@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+16-18% less wall time, with **byte-identical output**. No flag, default,
+palette, or compression threshold changed.
+
+Measured over the 20-clip Frinkiac corpus at four threads (geometric
+mean): 19% more throughput at `--lossy 30 --hold 12` and 23% at the
+defaults. Every clip improves, by 3% to 48%. These figures are from a
+4-vCPU machine with dispatch pinned to what Cascade Lake detects. See
+[bench/frame-reuse.md](bench/frame-reuse.md).
+
+- `--dither auto` carries results over from the previous frame. It works
+  on strips of rows through consecutive frames, looks up the nearest
+  colour only for pixels that changed, and copies dithered segments whose
+  inputs did not. Quantizing takes 40% less time.
+- Frames and the shared nearest-colour table are allocated in transparent
+  huge pages on 64-bit Linux where the kernel allows it, and RGBA frame
+  buffers are reused once packed.
+- Median cut splits boxes in parallel, with the same result.
+
 ## 0.8.0
 
 A third faster, with **byte-identical output**. No flag, default, palette,
