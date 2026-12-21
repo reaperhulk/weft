@@ -5,7 +5,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod bigmem;
 mod bluenoise;
 mod color;
 mod dither;
@@ -17,7 +16,6 @@ mod palette;
 mod pool;
 mod simdops;
 
-use bigmem::{FrameArena, FrameBuf};
 use dither::{Dither, Quantizer};
 use input::{Frame, VideoIn};
 use pool::Pool;
@@ -367,22 +365,6 @@ fn run(args: &Args) -> io::Result<()> {
     // bytes per pixel on noisy content, to a modest transient.
     let batch_cap = 2 * nthreads;
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Frame)>(batch_cap);
-    // Frames as they arrive, and as opaque RGBA is kept after pass 1.
-    let in_arena = FrameArena::new(match meta.chroma {
-        Some(c) => c.frame_bytes(w, h),
-        None => w * h * 4,
-    });
-    let rgb_arena = FrameArena::new(w * h * 3);
-    // RGBA buffers whose frame has been packed, for the reader to fill
-    // again instead of a fresh one.
-    let spare: Mutex<Vec<FrameBuf>> = Mutex::new(Vec::new());
-    let recycle = |rgba: FrameBuf| {
-        // The reader has no use for the RGBA that a prefilter made of a
-        // Y4M frame: its own frames are smaller, and it fills what it gets.
-        if meta.chroma.is_none() {
-            spare.lock().unwrap().push(rgba);
-        }
-    };
     const BUCKETS: usize = 256;
     /// Most rows a strip task covers: 32 rows of 480 px is ~60 KiB of
     /// source per frame, which stays cache-resident from one frame's
@@ -413,7 +395,7 @@ fn run(args: &Args) -> io::Result<()> {
     // has no stored RGB, its rows converted to colour keys.
     let mut since: Vec<u32> = Vec::new();
     let mut modes: Vec<palette::StripMode> = Vec::new();
-    let mut prev_raw: Option<FrameBuf> = None;
+    let mut prev_raw: Option<Vec<u8>> = None;
     let mut prev_keys: Vec<u32> = Vec::new();
     let mut seen = 0usize;
     // Rows per strip. A strip walks its rows through the whole batch, so
@@ -426,7 +408,6 @@ fn run(args: &Args) -> io::Result<()> {
     let sort_runs = nthreads > 1;
     let (read_res, mut indexed_frames, any_alpha) = std::thread::scope(|scope| {
         let meta_ref = &meta;
-        let (in_arena_ref, spare_ref) = (&in_arena, &spare);
         let hold = args.hold;
         // The prefilters are opt-in. (--dither auto once implied --smooth 16
         // so its gate saw a denoised map; that inflated exact-palette
@@ -485,17 +466,19 @@ fn run(args: &Args) -> io::Result<()> {
             // fresh buffer for each frame, not copying into it. A helper
             // thread allocates and first-touches the buffers a few frames
             // ahead so the reader only does the read.
-            // A buffer whose frame has since been packed to RGB is as good
-            // as a fresh one, and already touched.
-            let (btx, brx) = std::sync::mpsc::sync_channel::<FrameBuf>(4);
-            let prefault = scope.spawn(move || loop {
-                let recycled = spare_ref.lock().unwrap().pop();
-                let buf = recycled.unwrap_or_else(|| {
-                    let mut buf = in_arena_ref.alloc();
-                    bigmem::touch_fresh(&mut buf);
-                    buf
-                });
-                if btx.send(buf).is_err() {
+            let fsize = if is_y4m {
+                meta_ref.chroma.unwrap().frame_bytes(w, h)
+            } else {
+                w * h * 4
+            };
+            let (btx, brx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+            let prefault = std::thread::spawn(move || loop {
+                // Deliberately not `vec![0; fsize]`: that is calloc, whose
+                // pages stay unmapped until first written, i.e. the fault
+                // would land on the reader after all. Storing the zeros
+                // is the first touch we want here.
+                let v: Vec<u8> = zeroed_by_writing(fsize, 0);
+                if btx.send(v).is_err() {
                     break;
                 }
             });
@@ -554,7 +537,7 @@ fn run(args: &Args) -> io::Result<()> {
                         for (y, row) in rgba.chunks_mut(w * 4).enumerate() {
                             src.fill_row(y, row);
                         }
-                        f = Frame::Rgba(rgba.into());
+                        f = Frame::Rgba(rgba);
                     }
                     if smooth > 0 {
                         let buf = match &mut f {
@@ -614,8 +597,8 @@ fn run(args: &Args) -> io::Result<()> {
                                 Frame::Yuv(_) => unreachable!("the pool converts Y4M frames"),
                             };
                             if next == 0 {
-                                held_prev = buf.to_vec();
-                                raw_prev = buf.to_vec();
+                                held_prev = buf.clone();
+                                raw_prev = buf.clone();
                                 held_mean = buf
                                     .iter()
                                     .map(|&v| (v as i16) << input::hold::MEAN_SHIFT)
@@ -753,7 +736,7 @@ fn run(args: &Args) -> io::Result<()> {
                 let bufs: Vec<&[u8]> = batch
                     .iter()
                     .map(|(_, f)| match f {
-                        Frame::Rgba(b) => &b[..],
+                        Frame::Rgba(b) => b.as_slice(),
                         _ => unreachable!("pass 1 sees frames as they were read"),
                     })
                     .collect();
@@ -789,46 +772,26 @@ fn run(args: &Args) -> io::Result<()> {
             // The scan just told us which RGBA frames use any
             // transparency; in one that doesn't, the alpha plane is a
             // constant and the frame can be packed to RGB for the rest of
-            // its (clip-long) life. The RGBA buffer goes back to the reader
+            // its (clip-long) life. The RGBA buffer is freed at once
             // (bar the batch's last, which the next batch compares
             // against), so the extra resident bytes are one frame per busy
             // worker, not one per clip.
             let last = batch.len() - 1;
-            let opaque_rgba = |k: usize, f: &Frame| matches!(f, Frame::Rgba(_)) && !frame_alpha[k];
-            let n = (0..)
-                .zip(&batch)
-                .filter(|(k, (_, f))| opaque_rgba(*k, f))
-                .count();
-            let mut fresh = rgb_arena.alloc_many(n, pool).into_iter();
-            let batch: Vec<(usize, Frame, Option<FrameBuf>)> = (0..)
-                .zip(batch)
-                .map(|(k, (i, f))| {
-                    let rgb = opaque_rgba(k, &f).then(|| fresh.next().unwrap());
-                    (i, f, rgb)
-                })
-                .collect();
-            let packed: Vec<(usize, Frame, Option<FrameBuf>)> =
-                pool.map_into(batch, |_, k, (i, f, rgb)| match (f, rgb) {
-                    (Frame::Rgba(rgba), Some(mut rgb)) => {
-                        color::rgba_to_rgb(&rgba, &mut rgb);
-                        let keep = if k == last {
-                            Some(rgba)
-                        } else {
-                            recycle(rgba);
-                            None
-                        };
-                        (i, Frame::Rgb(rgb), keep)
+            let packed: Vec<(usize, Frame, Option<Vec<u8>>)> =
+                pool.map_into(batch, |_, k, (i, f)| match f {
+                    Frame::Rgba(rgba) if !frame_alpha[k] => {
+                        let rgb = Frame::Rgb(color::rgba_to_rgb(&rgba));
+                        (i, rgb, (k == last).then_some(rgba))
                     }
-                    (Frame::Rgba(rgba), None) => {
-                        let keep = (k == last).then(|| rgba.to_vec().into());
+                    Frame::Rgba(rgba) => {
+                        let keep = (k == last).then(|| rgba.clone());
                         (i, Frame::Rgba(rgba), keep)
                     }
-                    (other, _) => (i, other, None),
+                    other => (i, other, None),
                 });
             for (i, f, keep) in packed {
                 frames.push((i, f));
                 if keep.is_some() {
-                    prev_raw.take().into_iter().for_each(&recycle);
                     prev_raw = keep;
                 }
             }
@@ -878,7 +841,6 @@ fn run(args: &Args) -> io::Result<()> {
         )
     });
     let (nread, t_smooth, t_hold, hold_mean_t, reader_times) = read_res?;
-    drop((spare, in_arena, rgb_arena));
     if indexed_frames.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

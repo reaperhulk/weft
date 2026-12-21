@@ -1168,7 +1168,7 @@ mod tests {
         let rgba = vec![
             255u8, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0,
         ];
-        let frame = crate::input::Frame::Rgba(rgba.into());
+        let frame = crate::input::Frame::Rgba(rgba);
         let src = crate::color::RowSource::new(&frame, 4, 1, None);
         let mut out = [9u8; 4];
         let mut scratch = QuantScratch::new(4, 1);
@@ -1186,7 +1186,7 @@ mod tests {
 
     fn quantize_rgba(q: &Quantizer, rgba: Vec<u8>, w: usize, h: usize, mode: Dither) -> Vec<u8> {
         let mut out = vec![0u8; w * h];
-        let frame = crate::input::Frame::Rgba(rgba.into());
+        let frame = crate::input::Frame::Rgba(rgba);
         let src = crate::color::RowSource::new(&frame, w, h, None);
         let mut scratch = QuantScratch::new(w, 1);
         q.quantize(&src, w, h, mode, &mut scratch, &mut out, None);
@@ -1271,8 +1271,8 @@ mod tests {
             let alpha = q.quantize(&src, w, h, Dither::Auto, &mut scratch, &mut out, None);
             (alpha, out)
         };
-        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba.into()));
-        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb.into()));
+        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba));
+        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb));
         assert!(!rgba_alpha && !rgb_alpha);
         assert_eq!(rgb_out, rgba_out);
     }
@@ -1328,8 +1328,8 @@ mod tests {
             let alpha = q.quantize(&src, w, h, Dither::Auto, &mut scratch, &mut out, None);
             (alpha, out)
         };
-        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba.into()));
-        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb.into()));
+        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba));
+        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb));
         assert!(!rgba_alpha && !rgb_alpha);
         assert_eq!(rgb_out, rgba_out);
         let live = band.live_tiles.load(std::sync::atomic::Ordering::Relaxed);
@@ -1388,11 +1388,9 @@ mod tests {
                         }
                     }
                     frames.push(if alpha {
-                        crate::input::Frame::Rgba(cur.clone().into())
+                        crate::input::Frame::Rgba(cur.clone())
                     } else {
-                        let mut rgb = vec![0u8; w * h * 3];
-                        crate::color::rgba_to_rgb(&cur, &mut rgb);
-                        crate::input::Frame::Rgb(rgb.into())
+                        crate::input::Frame::Rgb(crate::color::rgba_to_rgb(&cur))
                     });
                 }
                 let srcs: Vec<_> = frames
@@ -1646,7 +1644,7 @@ mod tests {
         }
         let rgba = rgba;
         let mut out = vec![0u8; 64];
-        let frame = crate::input::Frame::Rgba(rgba.into());
+        let frame = crate::input::Frame::Rgba(rgba);
         let src = crate::color::RowSource::new(&frame, 8, 8, None);
         let mut scratch = QuantScratch::new(8, 1);
         q.quantize(&src, 8, 8, Dither::Sierra2_4a, &mut scratch, &mut out, None);

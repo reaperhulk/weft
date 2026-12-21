@@ -258,18 +258,26 @@ long runs.
 Rejected in the frame-reuse round (4 vCPUs, Frinkiac corpus; see
 [`bench/frame-reuse.md`](../bench/frame-reuse.md)):
 
+- **Transparent huge pages** for frames and the shared nearest-colour
+  table (`MADV_HUGEPAGE` chunks, zeroed in parallel, RGBA buffers returned
+  to the reader). On a 4-vCPU VM it looked like the best part of the
+  round, taking wall time from about 0.91x to 0.84x of the baseline, and
+  still did with 16 encodes at once. In production-like use at high
+  concurrency it was **substantially slower** (reported on review; not
+  reproduced on the VM), so all of it was removed. Do not try this again
+  without a many-core machine running many encodes at once: a small VM
+  cannot show the contention.
+- **Returning buffers to the reader without the arena**, rejected for the
+  third time: 0.905x against 0.915x without at `--lossy 30 --hold 12`, but
+  0.940x against 0.899x at the defaults, and no better with several
+  encodes at once.
 - **Packing RGBA to RGB inside the counting tasks**, strip by strip while
   the pixels are in cache, instead of in a parallel region of its own:
-  0.996x wall, 1.010x CPU. What made packing look expensive was zeroing
-  its destination pages one at a time under a lock, which is fixed.
+  0.996x wall, 1.010x CPU (measured on top of the arena).
 - **Keeping the run buffers from batch to batch**: 1.001x wall. A first
   version that also kept the `RunSink` behind a mutex made the phase 21%
   *slower*, presumably because its running colour and count then live in
   memory rather than registers. Keep the sink a local.
-- **Frame arenas without returning buffers to the reader**, or the reverse:
-  1.05x and 1.07x against having both. Returning buffers was rejected
-  twice before; it pays now that the packed frames no longer come from
-  the same pages.
 
 ## Quantize
 

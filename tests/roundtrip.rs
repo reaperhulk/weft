@@ -446,8 +446,9 @@ fn y4m_prefilters_convert_and_hold() {
 /// to hide, so every dither mode must reproduce it exactly — including
 /// `bayer`, whose threshold offset would otherwise push closely spaced
 /// grays onto their neighbors (the shape of any soft gradient).
-/// Long enough for frame buffers to be used again: a prefilter turns Y4M
-/// frames into RGBA, whose buffers are not the size the reader needs.
+/// A prefilter turns Y4M frames into RGBA, whose buffers are not the size
+/// of the reader's. Long enough that a reader handed one back (tried once)
+/// would read past its frame.
 #[test]
 fn y4m_prefilters_read_every_frame_of_a_longer_clip() {
     let (w, h, n) = (64usize, 48usize, 60usize);

@@ -19,7 +19,6 @@
 //!   nearest for every integer color in the cell. Most cells end up with a
 //!   single candidate, collapsing lookup to one load.
 
-use crate::bigmem::Table;
 use crate::oklab::{oklab_to_srgb, LabConverter};
 use crate::pool;
 
@@ -1839,8 +1838,7 @@ pub struct NearestMap {
     // Each entry publishes the complete result. Relaxed atomic access is
     // sufficient: racing misses compute and store the same deterministic
     // index, with no associated payload requiring acquire/release ordering.
-    // On huge pages where available: lookups land all over its 16 MiB.
-    shared: Table<std::sync::atomic::AtomicU8>,
+    shared: Vec<std::sync::atomic::AtomicU8>,
     tiled: bool,
     /// Per-cell entry. Single-candidate cells (the fast path) pack
     /// `r<<24 | g<<16 | b<<8 | idx`, so the caller gets the palette color
@@ -2000,7 +1998,7 @@ impl NearestMap {
         drop(interned);
         NearestMap {
             kd: Vec::new(),
-            shared: Table::empty(),
+            shared: Vec::new(),
             tiled: false,
             direct,
             cands,
@@ -2026,7 +2024,9 @@ impl NearestMap {
         for (slot, c) in pal_rgb.iter_mut().zip(colors) {
             *slot = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
         }
-        let shared = Table::<std::sync::atomic::AtomicU8>::zeroed(1 << 24);
+        let shared: Vec<std::sync::atomic::AtomicU8> = (0..1 << 24)
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
         // The table arrives as untouched zero pages, and a lookup reads a
         // slot before it ever stores one. A page first touched by a read
         // is mapped to the kernel's shared zero page, and the store that
@@ -2038,8 +2038,7 @@ impl NearestMap {
         let pool = pool::global();
         if pool.threads() > 1 {
             const PAGE: usize = 4096;
-            // One huge page per task, so two threads never fault the same.
-            const CHUNK: usize = 512 * PAGE;
+            const CHUNK: usize = 64 * PAGE;
             pool.for_each(shared.len() / CHUNK, |_, i| {
                 for slot in shared[i * CHUNK..(i + 1) * CHUNK].iter().step_by(PAGE) {
                     slot.store(0, std::sync::atomic::Ordering::Relaxed);

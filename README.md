@@ -389,11 +389,6 @@ mostly idles, it costs 13% less CPU than rayon did (see
    and it doubles as the test for packing an all-opaque frame down to 3
    bytes/pixel for the rest of the run.
 
-   Frames are most of the memory the encoder touches, so on 64-bit Linux
-   they are laid out in chunks of a few transparent huge pages
-   (`src/bigmem.rs`), a batch's worth zeroed in parallel, and an RGBA
-   buffer goes back to the reader once its frame is packed.
-
    On Linux the encoder also asks for a 1 MiB pipe buffer on stdin (the
    default is 64 KiB, a tenth of a 480x360 RGBA frame), so a frame crosses
    from the decoder in one or two wake-ups rather than a dozen.
@@ -480,7 +475,7 @@ records improvements to nearest-color cell geometry and GIF delta bounds,
 with another 2.9% throughput gain and correctness checks on both architectures.
 
 [Reusing the previous frame](bench/frame-reuse.md) records the latest
-round: `--dither auto` carried from frame to frame, and huge pages.
+round: `--dither auto` carried from frame to frame.
 
 [`docs/experiments.md`](docs/experiments.md) records optimisations that
 were implemented, measured and **rejected**, with the numbers that killed

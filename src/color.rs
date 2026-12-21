@@ -181,8 +181,10 @@ fn grid_key(r: u8, g: u8, b: u8) -> u32 {
 /// Pack an all-opaque RGBA frame down to RGB, dropping the alpha byte.
 /// Callers must have established that no pixel is transparent (alpha
 /// < 128) — see `Frame::Rgb`.
-pub fn rgba_to_rgb(rgba: &[u8], rgb: &mut [u8]) {
-    crate::simdops::pack_rgba(crate::simdops::level(), rgba, rgb);
+pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = vec![0u8; rgba.len() / 4 * 3];
+    crate::simdops::pack_rgba(crate::simdops::level(), rgba, &mut rgb);
+    rgb
 }
 
 /// Where a planar YUV frame keeps the U and V samples of pixels `x` of row
@@ -444,11 +446,11 @@ mod tests {
         let h = 2;
         let buf = vec![235, 235, 235, 235, 128, 128];
         let mut out = vec![0u8; 16];
-        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C420), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C420), &mut out);
         assert_eq!(&out[..4], &[255, 255, 255, 255]);
 
         let buf = vec![16, 16, 16, 16, 128, 128];
-        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C420), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C420), &mut out);
         assert_eq!(&out[..4], &[0, 0, 0, 255]);
     }
 
@@ -460,10 +462,9 @@ mod tests {
         let rgba: Vec<u8> = (0..h as u8)
             .flat_map(|y| (0..w as u8).flat_map(move |x| [x * 10, y * 20, 30 + x, 255]))
             .collect();
-        let mut rgb = vec![0u8; 12];
-        rgba_to_rgb(&rgba, &mut rgb);
+        let rgb = rgba_to_rgb(&rgba);
         assert_eq!(rgb, vec![0, 0, 30, 10, 0, 31, 0, 20, 30, 10, 20, 31]);
-        let frame = Frame::Rgb(rgb.into());
+        let frame = Frame::Rgb(rgb);
         let mut out = vec![0u8; w * h * 4];
         frame_to_rgba(&frame, w, h, None, &mut out);
         assert_eq!(out, rgba);
@@ -473,10 +474,8 @@ mod tests {
     fn spans_match_whole_rows() {
         let (w, h) = (37usize, 5usize);
         let frames: Vec<(Frame, Option<Chroma>)> = {
-            let bytes = |len: usize| -> crate::bigmem::FrameBuf {
-                let v: Vec<u8> = (0..len).map(|i| (i * 73 + i / 7 * 29) as u8).collect();
-                v.into()
-            };
+            let bytes =
+                |len: usize| -> Vec<u8> { (0..len).map(|i| (i * 73 + i / 7 * 29) as u8).collect() };
             let cw = w.div_ceil(2);
             let yuv = |c, extra| (Frame::Yuv(bytes(w * h + extra)), Some(c));
             vec![
@@ -509,9 +508,9 @@ mod tests {
                 let mut other = bytes.to_vec();
                 other[at] ^= 0x80;
                 let other = match frame {
-                    Frame::Rgba(_) => Frame::Rgba(other.into()),
-                    Frame::Rgb(_) => Frame::Rgb(other.into()),
-                    Frame::Yuv(_) => Frame::Yuv(other.into()),
+                    Frame::Rgba(_) => Frame::Rgba(other),
+                    Frame::Rgb(_) => Frame::Rgb(other),
+                    Frame::Yuv(_) => Frame::Yuv(other),
                 };
                 let other = RowSource::new(&other, w, h, *chroma);
                 for y in 0..h {
@@ -543,7 +542,7 @@ mod tests {
             let buf: Vec<u8> = (0..len)
                 .map(|i| ((i * 73 + i / 7 * 29 + 17) & 0xff) as u8)
                 .collect();
-            let frame = Frame::Yuv(buf.into());
+            let frame = Frame::Yuv(buf);
             let src = RowSource::new(&frame, w, h, Some(chroma));
             for y in 0..h {
                 let mut plain = vec![0; w * 4];
@@ -576,7 +575,7 @@ mod tests {
             240, 34, 110, 146, // V
         ];
         let mut out = vec![0u8; 16];
-        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C444), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C444), &mut out);
         // red-ish first pixel (bt601 red: Y81 U90 V240)
         assert!(
             out[0] > 200 && out[1] < 60 && out[2] < 60,
