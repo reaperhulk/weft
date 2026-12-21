@@ -51,6 +51,50 @@ impl<'a> RowSource<'a> {
         }
     }
 
+    /// Fill `out` with pixels `x0..x1` of row `y`.
+    pub fn fill_span(&self, y: usize, mut x0: usize, x1: usize, mut out: &mut [u8]) {
+        let w = self.w;
+        let at = y * w + x0..y * w + x1;
+        let buf = match self.frame {
+            Frame::Rgba(buf) => return out.copy_from_slice(&buf[at.start * 4..at.end * 4]),
+            Frame::Rgb(buf) => return expand_row_rgb(&buf[at.start * 3..at.end * 3], out),
+            Frame::Yuv(buf) => buf,
+        };
+        // The converters start on the first pixel of a chroma sample.
+        if x0 & 1 == 1 && x1 > x0 + 1 {
+            let (first, rest) = out.split_at_mut(4);
+            self.fill_span(y, x0, x0 + 1, first);
+            (x0, out) = (x0 + 1, rest);
+        }
+        fill_span_yuv(buf, w, self.h, self.chroma.unwrap(), y, x0..x1, out)
+    }
+
+    /// Whether pixels `x0..x1` of row `y` are built from the same bytes in
+    /// `other`, a frame of the same clip: true means the same pixels.
+    /// (False can too, when one of the frames was packed and the other was
+    /// not.)
+    pub fn same_span(&self, other: &RowSource, y: usize, x0: usize, x1: usize) -> bool {
+        let w = self.w;
+        let at = y * w + x0..y * w + x1;
+        match (self.frame, other.frame) {
+            (Frame::Rgba(a), Frame::Rgba(b)) => {
+                let r = at.start * 4..at.end * 4;
+                same_bytes(&a[r.clone()], &b[r])
+            }
+            (Frame::Rgb(a), Frame::Rgb(b)) => {
+                let r = at.start * 3..at.end * 3;
+                same_bytes(&a[r.clone()], &b[r])
+            }
+            (Frame::Yuv(a), Frame::Yuv(b)) => {
+                let same = |r: std::ops::Range<usize>| same_bytes(&a[r.clone()], &b[r]);
+                same(at)
+                    && chroma_span(w, self.h, self.chroma.unwrap(), y, &(x0..x1))
+                        .is_none_or(|(u, v, _)| same(u) && same(v))
+            }
+            _ => false,
+        }
+    }
+
     /// Fill an RGBA row and, when the source is intrinsically opaque,
     /// emit its blue-noise grid keys as part of the same conversion pass.
     /// Returns whether `keys` was filled.
@@ -95,18 +139,24 @@ impl<'a> RowSource<'a> {
     }
 }
 
+/// Slice equality that does not go through libc's `memcmp`, which musl
+/// implements a byte at a time. Rows that differ usually do so early.
+#[inline]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let (ab, at) = a.as_chunks::<64>();
+    let (bb, bt) = b.as_chunks::<64>();
+    ab.iter()
+        .zip(bb)
+        .all(|(a, b)| a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0)
+        && at.iter().zip(bt).all(|(x, y)| x == y)
+}
+
 /// Re-expand a packed RGB row to RGBA. Frames are only stored as RGB when
 /// pass 1 found every pixel opaque, so the synthesized alpha is 255.
 #[inline]
 fn expand_row_rgb(row: &[u8], out: &mut [u8]) {
-    for (dst, src) in out
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(row.as_chunks::<3>().0)
-    {
-        *dst = [src[0], src[1], src[2], 255];
-    }
+    crate::simdops::expand_rgb(crate::simdops::level(), row, out);
 }
 
 #[inline]
@@ -131,66 +181,57 @@ fn grid_key(r: u8, g: u8, b: u8) -> u32 {
 /// Pack an all-opaque RGBA frame down to RGB, dropping the alpha byte.
 /// Callers must have established that no pixel is transparent (alpha
 /// < 128) — see `Frame::Rgb`.
-pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
-    let px = rgba.as_chunks::<4>().0;
-    let mut rgb = vec![0u8; px.len() * 3];
-    for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(px) {
-        *dst = [src[0], src[1], src[2]];
-    }
-    rgb
+pub fn rgba_to_rgb(rgba: &[u8], rgb: &mut [u8]) {
+    crate::simdops::pack_rgba(crate::simdops::level(), rgba, rgb);
+}
+
+/// Where a planar YUV frame keeps the U and V samples of pixels `x` of row
+/// `y`, and the shift from a pixel to a sample; `None` without chroma.
+#[inline]
+fn chroma_span(
+    w: usize,
+    h: usize,
+    chroma: Chroma,
+    y: usize,
+    x: &std::ops::Range<usize>,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, u32)> {
+    let (cw, ch, cy, shift) = match chroma {
+        Chroma::Mono => return None,
+        Chroma::C420 => (w.div_ceil(2), h.div_ceil(2), y >> 1, 1),
+        Chroma::C422 => (w.div_ceil(2), h, y, 1),
+        Chroma::C444 => (w, h, y, 0),
+    };
+    let u = w * h + cy * cw;
+    let u = u + (x.start >> shift)..u + ((x.end - 1) >> shift) + 1;
+    let v = u.start + ch * cw..u.end + ch * cw;
+    Some((u, v, shift))
 }
 
 #[inline]
 fn fill_row_yuv(buf: &[u8], w: usize, h: usize, chroma: Chroma, y: usize, out: &mut [u8]) {
-    let cw = w.div_ceil(2);
-    match chroma {
-        Chroma::Mono => {
-            let yrow = &buf[y * w..y * w + w];
-            for (dst, &yy) in out.as_chunks_mut::<4>().0.iter_mut().zip(yrow.iter()) {
-                let g = clamp8((CY * (yy as i32 - 16) + ROUND) >> 16);
-                dst[0] = g;
-                dst[1] = g;
-                dst[2] = g;
-                dst[3] = 255;
-            }
-        }
-        Chroma::C420 => {
-            let ch = h.div_ceil(2);
-            let (yp, rest) = buf.split_at(w * h);
-            let (up, vp) = rest.split_at(cw * ch);
-            let crow = (y >> 1) * cw;
-            convert_row(
-                &yp[y * w..y * w + w],
-                &up[crow..crow + cw],
-                &vp[crow..crow + cw],
-                1,
-                out,
-            );
-        }
-        Chroma::C422 => {
-            let (yp, rest) = buf.split_at(w * h);
-            let (up, vp) = rest.split_at(cw * h);
-            let crow = y * cw;
-            convert_row(
-                &yp[y * w..y * w + w],
-                &up[crow..crow + cw],
-                &vp[crow..crow + cw],
-                1,
-                out,
-            );
-        }
-        Chroma::C444 => {
-            let (yp, rest) = buf.split_at(w * h);
-            let (up, vp) = rest.split_at(w * h);
-            let crow = y * w;
-            convert_row(
-                &yp[y * w..y * w + w],
-                &up[crow..crow + w],
-                &vp[crow..crow + w],
-                0,
-                out,
-            );
-        }
+    fill_span_yuv(buf, w, h, chroma, y, 0..w, out)
+}
+
+/// Convert pixels `x` of row `y`, which must not start halfway into a
+/// chroma sample unless there is only one.
+#[inline]
+fn fill_span_yuv(
+    buf: &[u8],
+    w: usize,
+    h: usize,
+    chroma: Chroma,
+    y: usize,
+    x: std::ops::Range<usize>,
+    out: &mut [u8],
+) {
+    let yrow = &buf[y * w + x.start..y * w + x.end];
+    if let Some((u, v, shift)) = chroma_span(w, h, chroma, y, &x) {
+        debug_assert!(shift == 0 || x.start & 1 == 0 || x.len() == 1);
+        return convert_row(yrow, &buf[u], &buf[v], shift, out);
+    }
+    for (dst, &yy) in out.as_chunks_mut::<4>().0.iter_mut().zip(yrow) {
+        let g = clamp8((CY * (yy as i32 - 16) + ROUND) >> 16);
+        *dst = [g, g, g, 255];
     }
 }
 
@@ -403,11 +444,11 @@ mod tests {
         let h = 2;
         let buf = vec![235, 235, 235, 235, 128, 128];
         let mut out = vec![0u8; 16];
-        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C420), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C420), &mut out);
         assert_eq!(&out[..4], &[255, 255, 255, 255]);
 
         let buf = vec![16, 16, 16, 16, 128, 128];
-        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C420), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C420), &mut out);
         assert_eq!(&out[..4], &[0, 0, 0, 255]);
     }
 
@@ -419,12 +460,72 @@ mod tests {
         let rgba: Vec<u8> = (0..h as u8)
             .flat_map(|y| (0..w as u8).flat_map(move |x| [x * 10, y * 20, 30 + x, 255]))
             .collect();
-        let rgb = rgba_to_rgb(&rgba);
+        let mut rgb = vec![0u8; 12];
+        rgba_to_rgb(&rgba, &mut rgb);
         assert_eq!(rgb, vec![0, 0, 30, 10, 0, 31, 0, 20, 30, 10, 20, 31]);
-        let frame = Frame::Rgb(rgb);
+        let frame = Frame::Rgb(rgb.into());
         let mut out = vec![0u8; w * h * 4];
         frame_to_rgba(&frame, w, h, None, &mut out);
         assert_eq!(out, rgba);
+    }
+
+    #[test]
+    fn spans_match_whole_rows() {
+        let (w, h) = (37usize, 5usize);
+        let frames: Vec<(Frame, Option<Chroma>)> = {
+            let bytes = |len: usize| -> crate::bigmem::FrameBuf {
+                let v: Vec<u8> = (0..len).map(|i| (i * 73 + i / 7 * 29) as u8).collect();
+                v.into()
+            };
+            let cw = w.div_ceil(2);
+            let yuv = |c, extra| (Frame::Yuv(bytes(w * h + extra)), Some(c));
+            vec![
+                (Frame::Rgba(bytes(w * h * 4)), None),
+                (Frame::Rgb(bytes(w * h * 3)), None),
+                yuv(Chroma::Mono, 0),
+                yuv(Chroma::C420, 2 * cw * h.div_ceil(2)),
+                yuv(Chroma::C422, 2 * cw * h),
+                yuv(Chroma::C444, 2 * w * h),
+            ]
+        };
+        for (frame, chroma) in &frames {
+            let src = RowSource::new(frame, w, h, *chroma);
+            let bytes: &[u8] = match frame {
+                Frame::Rgba(b) | Frame::Rgb(b) | Frame::Yuv(b) => b,
+            };
+            for y in 0..h {
+                let mut row = vec![0u8; w * 4];
+                src.fill_row(y, &mut row);
+                for x0 in 0..w {
+                    for x1 in x0 + 1..=w {
+                        let mut span = vec![0u8; (x1 - x0) * 4];
+                        src.fill_span(y, x0, x1, &mut span);
+                        assert_eq!(span, row[x0 * 4..x1 * 4], "{chroma:?} {y} {x0}..{x1}");
+                    }
+                }
+            }
+            // One byte differs: every span whose pixels do has to say so.
+            for at in (0..bytes.len()).step_by(3) {
+                let mut other = bytes.to_vec();
+                other[at] ^= 0x80;
+                let other = match frame {
+                    Frame::Rgba(_) => Frame::Rgba(other.into()),
+                    Frame::Rgb(_) => Frame::Rgb(other.into()),
+                    Frame::Yuv(_) => Frame::Yuv(other.into()),
+                };
+                let other = RowSource::new(&other, w, h, *chroma);
+                for y in 0..h {
+                    let (mut a, mut b) = (vec![0u8; w * 4], vec![0u8; w * 4]);
+                    src.fill_row(y, &mut a);
+                    other.fill_row(y, &mut b);
+                    for (x0, x1) in [(0, w), (0, 1), (15, 32), (16, 32), (32, w)] {
+                        let same = src.same_span(&other, y, x0, x1);
+                        assert!(!same || a[x0 * 4..x1 * 4] == b[x0 * 4..x1 * 4]);
+                        assert!(src.same_span(&src, y, x0, x1));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -442,7 +543,7 @@ mod tests {
             let buf: Vec<u8> = (0..len)
                 .map(|i| ((i * 73 + i / 7 * 29 + 17) & 0xff) as u8)
                 .collect();
-            let frame = Frame::Yuv(buf);
+            let frame = Frame::Yuv(buf.into());
             let src = RowSource::new(&frame, w, h, Some(chroma));
             for y in 0..h {
                 let mut plain = vec![0; w * 4];
@@ -475,7 +576,7 @@ mod tests {
             240, 34, 110, 146, // V
         ];
         let mut out = vec![0u8; 16];
-        frame_to_rgba(&Frame::Yuv(buf), w, h, Some(Chroma::C444), &mut out);
+        frame_to_rgba(&Frame::Yuv(buf.into()), w, h, Some(Chroma::C444), &mut out);
         // red-ish first pixel (bt601 red: Y81 U90 V240)
         assert!(
             out[0] > 200 && out[1] < 60 && out[2] < 60,

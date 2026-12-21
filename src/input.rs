@@ -1,5 +1,6 @@
 //! stdin readers: yuv4mpegpipe (auto-detected) and raw RGBA.
 
+use crate::bigmem::FrameBuf;
 use std::io::{self, BufRead, Read};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +32,13 @@ impl Chroma {
 /// frame.
 pub enum Frame {
     /// Raw RGBA, kept only for frames that actually carry transparency.
-    Rgba(Vec<u8>),
+    Rgba(FrameBuf),
     /// Packed RGB: an RGBA frame whose every pixel pass 1 found opaque, so
     /// the alpha plane is a constant and costs nothing to re-synthesize.
     /// A quarter smaller than `Rgba`, which is a quarter off the resident
     /// set for the overwhelmingly common alpha-free RGBA clip.
-    Rgb(Vec<u8>),
-    Yuv(Vec<u8>),
+    Rgb(FrameBuf),
+    Yuv(FrameBuf),
 }
 
 pub struct VideoIn {
@@ -151,7 +152,7 @@ impl FrameSource {
     /// Fill the caller's frame buffer (`buf.len()` bytes, already faulted
     /// in — see the reader's prefault thread in main.rs) from the stream.
     /// Returns None on immediate clean EOF; errors on a short read.
-    fn read_frame_into(&mut self, mut buf: Vec<u8>, what: &str) -> io::Result<Option<Vec<u8>>> {
+    fn read_frame_into(&mut self, mut buf: FrameBuf, what: &str) -> io::Result<Option<FrameBuf>> {
         let n = buf.len();
         let mut got = self.drain_buffered(&mut buf);
         while got < n {
@@ -186,7 +187,7 @@ impl FrameSource {
 
 /// Read the next Y4M frame (FRAME marker + planes) into `buf`, which must
 /// hold exactly one frame (`Chroma::frame_bytes`), or None at EOF.
-pub fn read_y4m_frame(r: &mut FrameSource, buf: Vec<u8>) -> io::Result<Option<Frame>> {
+pub fn read_y4m_frame(r: &mut FrameSource, buf: FrameBuf) -> io::Result<Option<Frame>> {
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
         return Ok(None); // clean EOF
@@ -208,7 +209,7 @@ pub fn read_y4m_frame(r: &mut FrameSource, buf: Vec<u8>) -> io::Result<Option<Fr
 
 /// Read the next raw RGBA frame into `buf` (exactly w*h*4 bytes), or None
 /// at EOF.
-pub fn read_rgba_frame(r: &mut FrameSource, buf: Vec<u8>) -> io::Result<Option<Frame>> {
+pub fn read_rgba_frame(r: &mut FrameSource, buf: FrameBuf) -> io::Result<Option<Frame>> {
     Ok(r.read_frame_into(buf, "raw rgba")?.map(Frame::Rgba))
 }
 

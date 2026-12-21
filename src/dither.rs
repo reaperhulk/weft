@@ -123,17 +123,20 @@ pub struct QuantScratch {
     ors: Vec<u32>,
     c2c: Vec<u32>,
     att: Vec<u32>,
-    // Dither::Auto: whole-frame nearest indices, the previous row's
-    // long-run flags, and per-tile contour counts / live flags
-    idx_frame: Vec<u8>,
-    // padded rows for the SIMD scorer (BAND_PAD each side)
-    idxp: Vec<u8>,
-    flat_prev: Vec<u8>,
-    flat_cur: Vec<u8>,
-    ltmp: Vec<u8>,
-    cand: Vec<u8>,
-    tile_counts: Vec<u32>,
-    tile_live: Vec<u8>,
+    // Dither::Auto: two rows of source pixels, and which rows they are
+    // (see `Quantizer::dither_strip`)
+    src_rows: [Vec<u8>; 2],
+    held: [Vec<usize>; 2],
+}
+
+/// The stage arrays of [`Quantizer::dither_seg`], from a `QuantScratch`.
+struct Stages<'a> {
+    cache: &'a mut crate::palette::IdxCache,
+    pk1: &'a mut [u32],
+    pk2: &'a mut [u32],
+    ors: &'a mut [u32],
+    c2c: &'a mut [u32],
+    keys2: &'a mut [u32],
 }
 
 impl QuantScratch {
@@ -165,15 +168,53 @@ impl QuantScratch {
             // 256 = no attenuation: with the gate off this is never
             // rewritten and the threshold pick reduces to the ungated one
             att: vec![256; w],
-            idx_frame: Vec::new(),
-            idxp: vec![0xFF; w + 2 * crate::simdops::BAND_PAD],
-            flat_prev: vec![0; w + 2 * crate::simdops::BAND_PAD],
-            flat_cur: vec![0; w + 2 * crate::simdops::BAND_PAD],
-            ltmp: vec![0; w + 2 * crate::simdops::BAND_PAD],
-            cand: vec![0; w],
-            tile_counts: Vec::new(),
-            tile_live: Vec::new(),
+            src_rows: [const { Vec::new() }; 2],
+            held: [const { Vec::new() }; 2],
         }
+    }
+}
+
+/// Working state of [`Quantizer::nearest_strip`]: what a strip looked like
+/// in the frame before.
+pub struct StripScratch {
+    row: Vec<u8>,
+    new_keys: Vec<u32>,
+    changed: Vec<u16>,
+    /// Per row, starting with the one above the strip if there is one:
+    /// source cache addresses (that is, colours),
+    keys: Vec<u32>,
+    /// long-run flags, a bit per pixel,
+    flat: Vec<u64>,
+    /// and contours in each tile.
+    row_counts: Vec<u32>,
+    /// Indices of the row above the strip.
+    idx_above: Vec<u8>,
+    // the scorer's workspace, a bit per pixel
+    joins: Vec<u64>,
+}
+
+impl StripScratch {
+    pub fn new(w: usize) -> Self {
+        StripScratch {
+            row: vec![0; w * 4],
+            new_keys: vec![0; w],
+            changed: vec![0; w],
+            keys: Vec::new(),
+            flat: Vec::new(),
+            row_counts: Vec::new(),
+            idx_above: vec![0; w],
+            joins: vec![0; w.div_ceil(64)],
+        }
+    }
+
+    /// Prepare for a new strip of `rows` rows. A strip's first frame
+    /// writes every row's keys and flags, so only the counts, which are
+    /// adjusted, need clearing.
+    fn reset(&mut self, w: usize, rows: usize, tx: usize) {
+        self.keys.resize(rows * w, 0);
+        self.flat.resize(rows * w.div_ceil(64), 0);
+        self.row_counts.clear();
+        self.row_counts.resize(rows * tx, 0);
     }
 }
 
@@ -209,7 +250,28 @@ impl<'a> Quantizer<'a> {
                 self.quantize_plain_scaled(src, w, h, scratch, out, scale)
             }
             Dither::Auto => match self.band {
-                Some(b) => self.quantize_bluenoise_auto(src, w, h, scratch, out, b, scale),
+                Some(b) => {
+                    let mut strip = StripScratch::new(w);
+                    let counts = self.nearest_strip(
+                        std::slice::from_ref(src),
+                        &mut [&mut *out],
+                        0,
+                        w,
+                        h,
+                        &mut strip,
+                        b,
+                    );
+                    let live = Self::live_tiles(&counts, w, h, b);
+                    self.dither_strip(
+                        std::slice::from_ref(src),
+                        &mut [out],
+                        &mut Vec::from_iter(scale),
+                        &[live],
+                        0,
+                        w,
+                        scratch,
+                    )
+                }
                 None => self.quantize_bluenoise(src, w, h, scratch, out),
             },
             Dither::Sierra2_4a => self.quantize_diffuse(src, w, h, scratch, out),
@@ -389,294 +451,416 @@ impl<'a> Quantizer<'a> {
         has_alpha
     }
 
-    /// `Dither::Auto`: the staged blue-noise pipeline with a per-tile
-    /// banding gate (see `BandGate`). Pass A looks up c1 for the whole
-    /// frame, storing one index byte per pixel, and scores each tile from
-    /// the run structure of the index map; pass B is the ungated pipeline
-    /// with the attenuation forced to zero in tiles that do not band, so
-    /// their far-candidate lookups are skipped and they emit c1 directly.
-    /// The c1 lookups are done once; pass B re-fills rows (a copy or
-    /// expand for packed frames) and re-derives the packed colour from the
-    /// stored index.
-    #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-    fn quantize_bluenoise_auto(
+    /// `Dither::Auto`, first half: nearest colours without dither, and how
+    /// many banding contours each 32x32 tile of them shows.
+    ///
+    /// Works on one strip of rows (`y0`, a multiple of the tile size, and
+    /// on) through consecutive frames `srcs`, writing each frame's indices
+    /// to its slice of `outs`. Most of a strip is usually what it was a
+    /// frame earlier, so only pixels whose colour changed are looked up,
+    /// and only rows whose indices changed (or lie under one that did) are
+    /// scored again. Returns the contour counts: tiles in row order, one
+    /// frame after another.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nearest_strip(
         &self,
-        src: &crate::color::RowSource,
+        srcs: &[crate::color::RowSource],
+        outs: &mut [&mut [u8]],
+        y0: usize,
         w: usize,
         h: usize,
-        scratch: &mut QuantScratch,
-        out: &mut [u8],
+        scratch: &mut StripScratch,
         band: &BandGate,
-        mut scale: Option<&mut [u8]>,
-    ) -> bool {
-        // 64-px stripes (mask-aligned): dead tiles then skip the probe and
-        // threshold stages at tile granularity instead of per 256
-        const TILE: usize = 64;
+    ) -> Vec<u32> {
         const T: usize = BandGate::TILE;
-        let mask32 = &crate::bluenoise::BLUE_NOISE_64_U32;
+        const SEG: usize = 64;
+        debug_assert!(y0.is_multiple_of(T));
         let level = crate::simdops::level();
-        let gate_on = self.gate > 0;
+        let rows = outs[0].len() / w;
+        debug_assert!(y0 + rows <= h);
         let tx = w.div_ceil(T);
-        let ty = h.div_ceil(T);
-        if scratch.idx_frame.len() < w * h {
-            scratch.idx_frame.resize(w * h, 0);
-        }
-        scratch.tile_counts.clear();
-        scratch.tile_counts.resize(tx * ty, 0);
-        scratch.tile_live.clear();
-        scratch.tile_live.resize(tx * ty, 0);
-
-        // ---- pass A: c1 per pixel, tile contour counts ----------------
-        for y in 0..h {
-            let (before, rest) = scratch.idx_frame.split_at_mut(y * w);
-            let irow = &mut rest[..w];
-            if self.nearest.uses_tiled_source_cache() {
-                src.fill_row(y, &mut scratch.row);
-                self.nearest
-                    .source_row(level, &scratch.row, &mut scratch.keys, irow);
-            } else {
-                let keys_ready =
-                    src.fill_row_with_grid_keys(y, &mut scratch.row, &mut scratch.keys);
-                if !keys_ready {
-                    crate::simdops::bn_keys(level, &scratch.row, &mut scratch.keys);
-                }
-                let cache = &mut scratch.cache;
-                let row = &scratch.row[..];
-                for i in 0..w {
-                    if let Some(p) = row.get((i + 8) * 4..(i + 8) * 4 + 4) {
-                        self.nearest.prefetch_cache_slot(cache, p[0], p[1], p[2]);
-                    }
-                    let p = &row[i * 4..i * 4 + 4];
-                    irow[i] =
-                        self.nearest
-                            .lookup_cache_first(cache, scratch.keys[i], p[0], p[1], p[2])
-                            as u8;
-                }
+        let tiles = tx * rows.div_ceil(T);
+        // Contours are also looked for between a row and the one above, so
+        // the strip starts one row early, on a row that is not its own.
+        let above = (y0 > 0) as usize;
+        scratch.reset(w, above + rows, tx);
+        let mut totals = vec![0u32; tiles];
+        let mut all = Vec::with_capacity(tiles * srcs.len());
+        for (k, src) in srcs.iter().enumerate() {
+            let (done, rest) = outs.split_at_mut(k);
+            let out = &mut *rest[0];
+            if let Some(prev) = done.last() {
+                out.copy_from_slice(prev);
             }
-            // score: run flags + contour candidates (SIMD), then the sparse
-            // colour-pair test on candidates, counted per tile
-            const P: usize = crate::simdops::BAND_PAD;
-            scratch.idxp[P..P + w].copy_from_slice(irow);
-            let prev_row: Option<&[u8]> = if y > 0 {
-                Some(&before[(y - 1) * w..])
-            } else {
-                None
-            };
-            crate::simdops::band_score_row(
-                level,
-                &scratch.idxp,
-                prev_row,
-                &scratch.flat_prev,
-                &mut scratch.flat_cur,
-                &mut scratch.ltmp,
-                &mut scratch.cand,
-                w,
-            );
-            let counts = &mut scratch.tile_counts;
-            let trow = (y / T) * tx;
-            let pairs = &band.pairs;
-            let cand = &scratch.cand;
-            // candidates are sparse: skip 8 pixels at a time when none
-            let mut i = 0usize;
-            while i < w {
-                if i + 8 <= w && u64::from_ne_bytes(cand[i..i + 8].try_into().unwrap()) == 0 {
-                    i += 8;
+            let mut above_changed = false;
+            for r in 0..above + rows {
+                let y = y0 + r - above;
+                let irow = if r < above {
+                    &mut scratch.idx_above[..]
+                } else {
+                    &mut out[(r - above) * w..][..w]
+                };
+                // ---- indices
+                let keys = &mut scratch.keys[r * w..(r + 1) * w];
+                let changed = if k == 0 {
+                    src.fill_row(y, &mut scratch.row);
+                    self.nearest.source_row(level, &scratch.row, keys, irow);
+                    true
+                } else {
+                    let mut changed = false;
+                    // Convert each run of 64-pixel segments with different
+                    // bytes in them.
+                    let same = |x0| src.same_span(&srcs[k - 1], y, x0, w.min(x0 + SEG));
+                    let mut x1 = 0;
+                    while let Some(x0) = (x1..w).step_by(SEG).find(|&x| !same(x)) {
+                        x1 = (x0 + SEG..w).step_by(SEG).find(|&x| same(x)).unwrap_or(w);
+                        let row = &mut scratch.row[x0 * 4..x1 * 4];
+                        let new_keys = &mut scratch.new_keys[..x1 - x0];
+                        let keys = &mut keys[x0..x1];
+                        src.fill_span(y, x0, x1, row);
+                        self.nearest.source_keys(level, row, new_keys);
+                        let list = &mut scratch.changed;
+                        let n = crate::simdops::take_changed(level, keys, new_keys, list);
+                        changed |=
+                            self.nearest
+                                .source_changed(row, keys, &list[..n], &mut irow[x0..x1]);
+                    }
+                    changed
+                };
+                // ---- contours
+                if !changed && !above_changed {
                     continue;
                 }
-                let c = cand[i];
-                if c != 0 {
-                    let b = irow[i];
-                    if c & 1 != 0 && pairs[irow[i - 1] as usize * 256 + b as usize] != 0 {
-                        counts[trow + i / T] += 1;
-                    }
-                    if c & 2 != 0 && pairs[prev_row.unwrap()[i] as usize * 256 + b as usize] != 0 {
-                        counts[trow + i / T] += 1;
+                above_changed = changed;
+                // `r` counts from the row above the strip if there is one
+                let index_row = |r: usize| match r.checked_sub(above) {
+                    Some(own) => &out[own * w..][..w],
+                    None => &scratch.idx_above[..],
+                };
+                let irow = index_row(r);
+                let words = w.div_ceil(64);
+                let (flat_above, flat) = scratch.flat[..(r + 1) * words].split_at_mut(r * words);
+                let above_row = r
+                    .checked_sub(1)
+                    .map(|a| (index_row(a), &flat_above[a * words..]));
+                let counts = &mut scratch.row_counts[r * tx..(r + 1) * tx];
+                let totals = &mut totals[r.saturating_sub(above) / T * tx..][..tx];
+                if r >= above {
+                    for (t, c) in totals.iter_mut().zip(counts.iter()) {
+                        *t -= c;
                     }
                 }
-                i += 1;
+                counts.fill(0);
+                // There are few candidates; test the colour pair of each.
+                let pairs = &band.pairs;
+                let joins = &mut scratch.joins;
+                crate::simdops::band_score_row(level, irow, above_row, flat, joins, |x, kinds| {
+                    let b = irow[x] as usize;
+                    if kinds & 1 != 0 {
+                        counts[x / T] += (pairs[irow[x - 1] as usize * 256 + b] != 0) as u32;
+                    }
+                    if kinds & 2 != 0 {
+                        let up = above_row.unwrap().0[x] as usize;
+                        counts[x / T] += (pairs[up * 256 + b] != 0) as u32;
+                    }
+                });
+                if r < above {
+                    continue; // scored for its flags; its strip counts it
+                }
+                for (t, c) in totals.iter_mut().zip(counts.iter()) {
+                    *t += c;
+                }
             }
-            std::mem::swap(&mut scratch.flat_prev, &mut scratch.flat_cur);
+            all.extend_from_slice(&totals);
         }
-        // tile decision
-        let mut live = 0u64;
-        for tyy in 0..ty {
-            let th = T.min(h - tyy * T);
-            for txx in 0..tx {
-                let tw = T.min(w - txx * T);
-                let area = (tw * th) as u32;
-                let l = scratch.tile_counts[tyy * tx + txx] * BandGate::DENSITY > area;
-                scratch.tile_live[tyy * tx + txx] = l as u8;
-                live += l as u64;
-            }
-        }
+        all
+    }
+
+    /// Which 32x32 tiles of a frame to dither, a byte per tile, from the
+    /// contour counts [`Self::nearest_strip`] took.
+    pub fn live_tiles(counts: &[u32], w: usize, h: usize, band: &BandGate) -> Vec<u8> {
+        const T: usize = BandGate::TILE;
+        let tx = w.div_ceil(T);
+        debug_assert_eq!(counts.len(), tx * h.div_ceil(T));
+        let mut tiles: Vec<u8> = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let tw = T.min(w - i % tx * T);
+                let th = T.min(h - i / tx * T);
+                (c * BandGate::DENSITY > (tw * th) as u32) as u8
+            })
+            .collect();
+        let mut live = tiles.iter().map(|&l| l as u64).sum::<u64>();
+        let total = tiles.len() as u64;
         // a frame that bands almost everywhere is gradient content: dither
         // it whole. Mixed tiles on such frames measured worse than either
         // extreme (LZW loses the pattern's regularity, and seams show).
-        if live * BandGate::FULL_DENOM > (tx * ty) as u64 * BandGate::FULL_NUM {
-            scratch.tile_live.fill(1);
-            live = (tx * ty) as u64;
+        if live * BandGate::FULL_DENOM > total * BandGate::FULL_NUM {
+            tiles.fill(1);
+            live = total;
         }
-        band.live_tiles
-            .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
-        band.total_tiles
-            .fetch_add((tx * ty) as u64, std::sync::atomic::Ordering::Relaxed);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        band.live_tiles.fetch_add(live, relaxed);
+        band.total_tiles.fetch_add(total, relaxed);
+        tiles
+    }
 
-        // ---- pass B: staged pipeline, attenuation masked per tile --------
+    /// `Dither::Auto`, second half: the staged blue-noise pipeline over
+    /// the tiles that band. The others keep their nearest colour.
+    ///
+    /// Works like [`Self::nearest_strip`] on one strip of rows through
+    /// consecutive frames. `outs` holds each frame's nearest indices and is
+    /// dithered in place; `live` has each whole frame's
+    /// [`Self::live_tiles`]; `scales` is each frame's rows of the lossy
+    /// scale map, or empty. Dither depends only on a pixel, the two whose
+    /// difference from it measures activity (left and up), and its place in
+    /// the mask, so 64 pixels in which all of those are what they were a
+    /// frame earlier are copied from that frame's result. Returns true if
+    /// any pixel was transparent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dither_strip(
+        &self,
+        srcs: &[crate::color::RowSource],
+        outs: &mut [&mut [u8]],
+        scales: &mut [&mut [u8]],
+        live: &[Vec<u8>],
+        y0: usize,
+        w: usize,
+        scratch: &mut QuantScratch,
+    ) -> bool {
+        const T: usize = BandGate::TILE;
+        // The width of the blue-noise mask, and two tiles.
+        const SEG: usize = 64;
+        /// 64 pixels of each row in a row of tiles that need work.
+        struct Seg {
+            s: usize,
+            /// Some of it is dithered.
+            live: bool,
+            /// The frame before dithered the same tiles of it.
+            reusable: bool,
+            /// It is what it was a frame before in the row above.
+            same_above: bool,
+        }
+        debug_assert!(y0.is_multiple_of(T));
+        debug_assert!(scales.is_empty() || scales.len() == outs.len());
+        let level = crate::simdops::level();
+        let rows = outs[0].len() / w;
+        let tx = w.div_ceil(T);
+        let nseg = w.div_ceil(SEG);
         let mut has_alpha = false;
-        let opaque = src.is_intrinsically_opaque();
-        let mut skipped_row = false;
-        for y in 0..h {
-            let tlive = &scratch.tile_live[(y / T) * tx..(y / T + 1) * tx];
-            // An opaque row with no live tiles already has its final
-            // indices. No activity, colour expansion, or threshold work
-            // is needed unless the caller requested an activity scale.
-            if opaque && scale.is_none() && tlive.iter().all(|&v| v == 0) {
-                out[y * w..(y + 1) * w].copy_from_slice(&scratch.idx_frame[y * w..(y + 1) * w]);
-                skipped_row = true;
-                continue;
-            }
-            // A skipped tile row did not populate the activity reference.
-            // Refill it before dithering resumes.
-            if gate_on && skipped_row {
-                src.fill_row(y - 1, &mut scratch.row2);
-            }
-            skipped_row = false;
-            // Keys are not needed in pass B (c1 is stored). Opaque RGB and
-            // YUV sources can therefore skip key generation and alpha
-            // detection while the activity pass reads their RGBA row.
-            src.fill_row(y, &mut scratch.row);
-            let has_alpha_row = if gate_on && opaque {
-                let prev: &[u8] = if y == 0 { &scratch.row } else { &scratch.row2 };
-                crate::simdops::bn_activity(level, &scratch.row, prev, self.gate, &mut scratch.att);
-                false
-            } else if gate_on {
-                let prev: &[u8] = if y == 0 { &scratch.row } else { &scratch.row2 };
-                crate::simdops::bn_keys_att(
-                    level,
-                    &scratch.row,
-                    prev,
-                    self.gate,
-                    &mut scratch.keys,
-                    &mut scratch.att,
-                )
+        let mut segs: Vec<Seg> = Vec::with_capacity(nseg);
+        // Two rows of source pixels, by parity, one pixel in from the left
+        // so that every pixel has a left neighbour. `held` says which row
+        // of the current frame each segment of them is from.
+        for row in &mut scratch.src_rows {
+            row.resize((w + 1) * 4, 0);
+        }
+        for (k, src) in srcs.iter().enumerate() {
+            let (done, rest) = outs.split_at_mut(k);
+            let (out, prev_out) = (&mut *rest[0], done.last());
+            let (mut scale, prev_scale) = if scales.is_empty() {
+                (None, None)
             } else {
-                scratch.att.fill(256);
-                if !opaque {
-                    crate::simdops::bn_keys(level, &scratch.row, &mut scratch.keys)
-                } else {
-                    false
-                }
+                let (done, rest) = scales.split_at_mut(k);
+                (Some(&mut *rest[0]), done.last())
             };
-            has_alpha |= has_alpha_row;
-            if let Some(scale) = scale.as_deref_mut() {
-                // lossy cap: full in dithered tiles, activity-scaled elsewhere
-                let srow = &mut scale[y * w..(y + 1) * w];
-                for (txx, &l) in tlive.iter().enumerate() {
-                    let x0 = txx * T;
-                    let x1 = (x0 + T).min(w);
-                    if l != 0 {
-                        srow[x0..x1].fill(255);
-                    } else {
-                        for (s, &a) in srow[x0..x1].iter_mut().zip(&scratch.att[x0..x1]) {
-                            *s = lossy_scale_from_att(a);
+            let opaque = src.is_intrinsically_opaque();
+            for held in &mut scratch.held {
+                held.clear();
+                held.resize(nseg, usize::MAX);
+            }
+            for r in 0..rows {
+                let y = y0 + r;
+                if r.is_multiple_of(T) {
+                    let tiles = y / T * tx..(y / T + 1) * tx;
+                    let now = live[k][tiles.clone()].chunks(SEG / T);
+                    segs.clear();
+                    for (s, now) in now.enumerate() {
+                        let any = now.contains(&1);
+                        // An opaque segment with no live tiles already has
+                        // its final indices.
+                        if !any && opaque && scale.is_none() {
+                            continue;
                         }
+                        let first = s * (SEG / T);
+                        let reusable =
+                            k > 0 && live[k - 1][tiles.clone()][first..first + now.len()] == *now;
+                        segs.push(Seg {
+                            s,
+                            live: any,
+                            reusable,
+                            same_above: reusable
+                                && (y == 0
+                                    || src.same_span(
+                                        &srcs[k - 1],
+                                        y - 1,
+                                        s * SEG,
+                                        w.min((s + 1) * SEG),
+                                    )),
+                        });
                     }
                 }
-            }
-            for (txx, &l) in tlive.iter().enumerate() {
-                if l == 0 {
-                    let x0 = txx * T;
-                    scratch.att[x0..(x0 + T).min(w)].fill(0);
-                }
-            }
-            let mrow: &[u32; 64] = mask32[(y & 63) << 6..((y & 63) << 6) + 64]
-                .try_into()
-                .unwrap();
-            let irow = &scratch.idx_frame[y * w..(y + 1) * w];
-            let mut x0 = 0usize;
-            while x0 < w {
-                let tw = TILE.min(w - x0);
-                let row = &scratch.row[x0 * 4..(x0 + tw) * 4];
-                let orow = &mut out[y * w + x0..y * w + x0 + tw];
-                let att = &scratch.att[x0..x0 + tw];
-                let cache = &mut scratch.cache;
-                let tile_live = att.iter().any(|&a| a != 0);
-                if tile_live {
-                    for i in 0..tw {
-                        scratch.pk1[i] = self.nearest.packed(irow[x0 + i]);
+                let mrow: &[u32; 64] = crate::bluenoise::BLUE_NOISE_64_U32
+                    [(y & 63) << 6..((y & 63) << 6) + 64]
+                    .try_into()
+                    .unwrap();
+                for seg in &mut segs {
+                    let (x0, x1) = (seg.s * SEG, w.min((seg.s + 1) * SEG));
+                    let at = r * w + x0..r * w + x1;
+                    let left = x0.saturating_sub(1);
+                    let same = seg.reusable && src.same_span(&srcs[k - 1], y, left, x1);
+                    if std::mem::replace(&mut seg.same_above, same) && same {
+                        out[at.clone()].copy_from_slice(&prev_out.unwrap()[at.clone()]);
+                        if let Some(scale) = &mut scale {
+                            scale[at.clone()].copy_from_slice(&prev_scale.unwrap()[at]);
+                        }
+                        continue;
                     }
-                }
-                let probe = if self.nearest.uses_tiled_source_cache() {
-                    crate::simdops::bn_probe_source
-                } else {
-                    crate::simdops::bn_probe
-                };
-                let tile_live = tile_live
-                    && probe(
-                        level,
-                        row,
-                        &scratch.pk1[..tw],
-                        &mut scratch.ors[..tw],
-                        &mut scratch.c2c[..tw],
-                        &mut scratch.keys2[..tw],
-                    );
-                if tile_live {
-                    if self.nearest.uses_tiled_source_cache() {
-                        self.nearest.source_probes(
-                            &scratch.c2c[..tw],
-                            &scratch.keys2[..tw],
-                            &scratch.ors[..tw],
-                            att,
-                            &mut scratch.pk2[..tw],
+                    // ---- source pixels
+                    let [even, odd] = &mut scratch.src_rows;
+                    let (cur, above) = if y & 1 == 0 { (even, odd) } else { (odd, even) };
+                    src.fill_span(y, left, x1, &mut cur[(left + 1) * 4..(x1 + 1) * 4]);
+                    if x0 == 0 {
+                        cur.copy_within(4..8, 0);
+                    }
+                    scratch.held[y & 1][seg.s] = y;
+                    // ---- attenuation
+                    let mut att = [256u32; SEG + 1];
+                    let tw = x1 - x0;
+                    if self.gate > 0 {
+                        let span = x0 * 4..(x1 + 1) * 4;
+                        if y > 0 && scratch.held[!y & 1][seg.s] != y - 1 {
+                            src.fill_span(y - 1, x0, x1, &mut above[(x0 + 1) * 4..(x1 + 1) * 4]);
+                        }
+                        let above = if y > 0 {
+                            &above[span.clone()]
+                        } else {
+                            &cur[span.clone()]
+                        };
+                        crate::simdops::bn_activity(
+                            level,
+                            &cur[span],
+                            above,
+                            self.gate,
+                            &mut att[..tw + 1],
                         );
+                    }
+                    let att = &mut att[1..tw + 1];
+                    let row = &cur[(x0 + 1) * 4..(x1 + 1) * 4];
+                    let orow = &mut out[at.clone()];
+                    let first = y / T * tx + seg.s * (SEG / T);
+                    let tiles = att.chunks_mut(T).zip(&live[k][first..]);
+                    if let Some(scale) = &mut scale {
+                        // lossy cap: full in dithered tiles, activity-scaled elsewhere
+                        for ((att, &l), scale) in tiles.zip(scale[at].chunks_mut(T)) {
+                            if l != 0 {
+                                scale.fill(255);
+                            } else {
+                                for (s, a) in scale.iter_mut().zip(att) {
+                                    *s = lossy_scale_from_att(*a);
+                                    *a = 0;
+                                }
+                            }
+                        }
                     } else {
-                        for i in 0..tw {
-                            if let Some(&c) = scratch.c2c.get(i + 8) {
-                                self.nearest.prefetch_cache_slot(
-                                    cache,
-                                    (c >> 16) as u8,
-                                    (c >> 8) as u8,
-                                    c as u8,
-                                );
-                            }
-                            if (scratch.ors[i] != 0) & (att[i] != 0) {
-                                let c = scratch.c2c[i];
-                                scratch.pk2[i] = self.nearest.lookup_cache_first(
-                                    cache,
-                                    scratch.keys2[i],
-                                    (c >> 16) as u8,
-                                    (c >> 8) as u8,
-                                    c as u8,
-                                );
+                        tiles.filter(|t| *t.1 == 0).for_each(|t| t.0.fill(0));
+                    }
+                    if seg.live {
+                        self.dither_seg(
+                            level,
+                            row,
+                            att,
+                            mrow,
+                            Stages {
+                                cache: &mut scratch.cache,
+                                pk1: &mut scratch.pk1,
+                                pk2: &mut scratch.pk2,
+                                ors: &mut scratch.ors,
+                                c2c: &mut scratch.c2c,
+                                keys2: &mut scratch.keys2,
+                            },
+                            orow,
+                        );
+                    }
+                    if !opaque {
+                        for (o, px) in orow.iter_mut().zip(row.as_chunks::<4>().0) {
+                            if px[3] < 128 {
+                                *o = self.trans_idx;
+                                has_alpha = true;
                             }
                         }
                     }
-                    crate::simdops::bn_threshold(
-                        level,
-                        row,
-                        &scratch.pk1[..tw],
-                        &scratch.pk2[..tw],
-                        mrow,
-                        att,
-                        orow,
-                    );
-                } else {
-                    orow.copy_from_slice(&irow[x0..x0 + tw]);
                 }
-                if has_alpha_row {
-                    for (o, px) in orow.iter_mut().zip(row.as_chunks::<4>().0) {
-                        if px[3] < 128 {
-                            *o = self.trans_idx;
-                        }
-                    }
-                }
-                x0 += tw;
-            }
-            if gate_on {
-                std::mem::swap(&mut scratch.row, &mut scratch.row2);
             }
         }
         has_alpha
+    }
+
+    /// Dither up to 64 pixels, aligned to the mask, whose nearest colours
+    /// are in `out`.
+    #[inline]
+    #[allow(clippy::needless_range_loop)]
+    fn dither_seg(
+        &self,
+        level: fearless_simd::Level,
+        row: &[u8],
+        att: &[u32],
+        mrow: &[u32; 64],
+        stages: Stages,
+        out: &mut [u8],
+    ) {
+        if att.iter().all(|&a| a == 0) {
+            return;
+        }
+        let tw = out.len();
+        let Stages {
+            cache,
+            pk1,
+            pk2,
+            ors,
+            c2c,
+            keys2,
+        } = stages;
+        let (pk1, pk2, ors) = (&mut pk1[..tw], &mut pk2[..tw], &mut ors[..tw]);
+        let (c2c, keys2) = (&mut c2c[..tw], &mut keys2[..tw]);
+        for (p, &i) in pk1.iter_mut().zip(&*out) {
+            *p = self.nearest.packed(i);
+        }
+        let tiled = self.nearest.uses_tiled_source_cache();
+        let probe = if tiled {
+            crate::simdops::bn_probe_source
+        } else {
+            crate::simdops::bn_probe
+        };
+        if !probe(level, row, pk1, ors, c2c, keys2) {
+            return;
+        }
+        if tiled {
+            self.nearest.source_probes(c2c, keys2, ors, att, pk2);
+        } else {
+            for i in 0..tw {
+                if let Some(&c) = c2c.get(i + 8) {
+                    self.nearest.prefetch_cache_slot(
+                        cache,
+                        (c >> 16) as u8,
+                        (c >> 8) as u8,
+                        c as u8,
+                    );
+                }
+                if (ors[i] != 0) & (att[i] != 0) {
+                    let c = c2c[i];
+                    pk2[i] = self.nearest.lookup_cache_first(
+                        cache,
+                        keys2[i],
+                        (c >> 16) as u8,
+                        (c >> 8) as u8,
+                        c as u8,
+                    );
+                }
+            }
+        }
+        crate::simdops::bn_threshold(level, row, pk1, pk2, mrow, att, out);
     }
 
     fn quantize_bluenoise_scalar(
@@ -984,7 +1168,7 @@ mod tests {
         let rgba = vec![
             255u8, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0,
         ];
-        let frame = crate::input::Frame::Rgba(rgba);
+        let frame = crate::input::Frame::Rgba(rgba.into());
         let src = crate::color::RowSource::new(&frame, 4, 1, None);
         let mut out = [9u8; 4];
         let mut scratch = QuantScratch::new(4, 1);
@@ -1002,7 +1186,7 @@ mod tests {
 
     fn quantize_rgba(q: &Quantizer, rgba: Vec<u8>, w: usize, h: usize, mode: Dither) -> Vec<u8> {
         let mut out = vec![0u8; w * h];
-        let frame = crate::input::Frame::Rgba(rgba);
+        let frame = crate::input::Frame::Rgba(rgba.into());
         let src = crate::color::RowSource::new(&frame, w, h, None);
         let mut scratch = QuantScratch::new(w, 1);
         q.quantize(&src, w, h, mode, &mut scratch, &mut out, None);
@@ -1020,7 +1204,7 @@ mod tests {
             }
         }
         let colors: Vec<[u8; 3]> = (0..16u8).map(|i| [i * 17; 3]).collect();
-        let nm = NearestMap::build(&colors);
+        let nm = NearestMap::build_source_auto(&colors);
         let mut band = BandGate::new(&nm);
         // Isolate the spatial policy from the colour-pair eligibility test.
         band.pairs.fill(1);
@@ -1071,7 +1255,7 @@ mod tests {
                 [v, v, v]
             })
             .collect();
-        let nm = NearestMap::build(&colors);
+        let nm = NearestMap::build_source_auto(&colors);
         let band = BandGate::new(&nm);
         let q = Quantizer {
             nearest: &nm,
@@ -1087,8 +1271,8 @@ mod tests {
             let alpha = q.quantize(&src, w, h, Dither::Auto, &mut scratch, &mut out, None);
             (alpha, out)
         };
-        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba));
-        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb));
+        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba.into()));
+        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb.into()));
         assert!(!rgba_alpha && !rgb_alpha);
         assert_eq!(rgb_out, rgba_out);
     }
@@ -1125,7 +1309,7 @@ mod tests {
                 [v, v, v]
             })
             .collect();
-        let nm = NearestMap::build(&colors);
+        let nm = NearestMap::build_source_auto(&colors);
         let mut band = BandGate::new(&nm);
         // Make every distinct pair eligible so the fixture definitely
         // transitions from skipped rows to a dithered row and back.
@@ -1144,13 +1328,134 @@ mod tests {
             let alpha = q.quantize(&src, w, h, Dither::Auto, &mut scratch, &mut out, None);
             (alpha, out)
         };
-        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba));
-        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb));
+        let (rgba_alpha, rgba_out) = run(crate::input::Frame::Rgba(rgba.into()));
+        let (rgb_alpha, rgb_out) = run(crate::input::Frame::Rgb(rgb.into()));
         assert!(!rgba_alpha && !rgb_alpha);
         assert_eq!(rgb_out, rgba_out);
         let live = band.live_tiles.load(std::sync::atomic::Ordering::Relaxed);
         let total = band.total_tiles.load(std::sync::atomic::Ordering::Relaxed);
         assert!(live > 0 && live < total);
+    }
+
+    /// Strips carry results from frame to frame; frames done one at a time
+    /// have nothing to carry. Both must give the same indices and scales.
+    #[test]
+    fn auto_strips_match_single_frames() {
+        const T: usize = BandGate::TILE;
+        let colors: Vec<[u8; 3]> = (0..24u8).map(|i| [i * 10, i * 10, 255 - i * 9]).collect();
+        let nm = NearestMap::build_source_auto(&colors);
+        let mut seed = 0x1234_5678u32;
+        let mut carried = 0;
+        for (w, h) in [(1usize, 1usize), (31, 40), (64, 33), (65, 70), (200, 100)] {
+            for (gate, alpha) in [(16, false), (16, true), (0, false)] {
+                let mut band = BandGate::new(&nm);
+                band.pairs.fill(1);
+                let q = Quantizer {
+                    nearest: &nm,
+                    trans_idx: colors.len() as u8,
+                    exact_palette: false,
+                    gate,
+                    band: Some(&band),
+                };
+                // A gradient beside noise beside a flat fill. Each frame
+                // changes some boxes of it, down to a pixel, moves none on
+                // some, and all on others.
+                let mut cur = vec![0u8; w * h * 4];
+                for (i, px) in cur.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i % w, i / w);
+                    let v = match x * 3 / w {
+                        0 => (x + y * 2) as u8,
+                        1 => xorshift(&mut seed) as u8,
+                        _ => 90,
+                    };
+                    *px = [v, v, 255 - v, 255];
+                }
+                let mut frames = Vec::new();
+                for k in 0..12 {
+                    for _ in 0..[0, 1, 3, 0, 40][k % 5] {
+                        let (x0, y0) = (
+                            xorshift(&mut seed) as usize % w,
+                            xorshift(&mut seed) as usize % h,
+                        );
+                        let size = 1 << (xorshift(&mut seed) % 7);
+                        let v = xorshift(&mut seed) as u8;
+                        for y in y0..h.min(y0 + size) {
+                            for x in x0..w.min(x0 + size) {
+                                let v = v.wrapping_add((x / 2 + y) as u8);
+                                let a = if alpha && v & 64 != 0 { 0 } else { 255 };
+                                cur[(y * w + x) * 4..][..4].copy_from_slice(&[v, v, v / 2, a]);
+                            }
+                        }
+                    }
+                    frames.push(if alpha {
+                        crate::input::Frame::Rgba(cur.clone().into())
+                    } else {
+                        let mut rgb = vec![0u8; w * h * 3];
+                        crate::color::rgba_to_rgb(&cur, &mut rgb);
+                        crate::input::Frame::Rgb(rgb.into())
+                    });
+                }
+                let srcs: Vec<_> = frames
+                    .iter()
+                    .map(|f| crate::color::RowSource::new(f, w, h, None))
+                    .collect();
+                let n = frames.len();
+                let mut scratch = QuantScratch::new_shared(w);
+                let mut want = vec![(vec![0u8; w * h], vec![0u8; w * h]); n];
+                for (src, (idx, scale)) in srcs.iter().zip(&mut want) {
+                    q.quantize(src, w, h, Dither::Auto, &mut scratch, idx, Some(scale));
+                }
+                for with_scale in [true, false] {
+                    let mut idx = vec![vec![0u8; w * h]; n];
+                    let mut scale = vec![vec![0u8; w * h]; if with_scale { n } else { 0 }];
+                    let mut strip_scratch = StripScratch::new(w);
+                    let mut counts = vec![Vec::new(); n];
+                    for s in 0..h.div_ceil(T) {
+                        let rows = s * T * w..w * h.min((s + 1) * T);
+                        let mut outs: Vec<_> =
+                            idx.iter_mut().map(|f| &mut f[rows.clone()]).collect();
+                        let strip = q.nearest_strip(
+                            &srcs,
+                            &mut outs,
+                            s * T,
+                            w,
+                            h,
+                            &mut strip_scratch,
+                            &band,
+                        );
+                        for (c, part) in counts.iter_mut().zip(strip.chunks(strip.len() / n)) {
+                            c.extend_from_slice(part);
+                        }
+                    }
+                    let live: Vec<_> = counts
+                        .iter()
+                        .map(|c| Quantizer::live_tiles(c, w, h, &band))
+                        .collect();
+                    carried += live.windows(2).filter(|l| l[0] == l[1]).count();
+                    for s in 0..h.div_ceil(T) {
+                        let rows = s * T * w..w * h.min((s + 1) * T);
+                        let mut outs: Vec<_> =
+                            idx.iter_mut().map(|f| &mut f[rows.clone()]).collect();
+                        let mut scales: Vec<_> =
+                            scale.iter_mut().map(|f| &mut f[rows.clone()]).collect();
+                        q.dither_strip(
+                            &srcs,
+                            &mut outs,
+                            &mut scales,
+                            &live,
+                            s * T,
+                            w,
+                            &mut scratch,
+                        );
+                    }
+                    for (k, (want_idx, want_scale)) in want.iter().enumerate() {
+                        assert!(idx[k] == *want_idx, "{w}x{h} gate {gate}, frame {k}");
+                        assert!(!with_scale || scale[k] == *want_scale, "{w}x{h}, frame {k}");
+                    }
+                }
+            }
+        }
+        assert!(carried > 0);
     }
 
     #[test]
@@ -1341,7 +1646,7 @@ mod tests {
         }
         let rgba = rgba;
         let mut out = vec![0u8; 64];
-        let frame = crate::input::Frame::Rgba(rgba);
+        let frame = crate::input::Frame::Rgba(rgba.into());
         let src = crate::color::RowSource::new(&frame, 8, 8, None);
         let mut scratch = QuantScratch::new(8, 1);
         q.quantize(&src, 8, 8, Dither::Sierra2_4a, &mut scratch, &mut out, None);

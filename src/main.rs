@@ -5,6 +5,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod bigmem;
 mod bluenoise;
 mod color;
 mod dither;
@@ -16,6 +17,7 @@ mod palette;
 mod pool;
 mod simdops;
 
+use bigmem::{FrameArena, FrameBuf};
 use dither::{Dither, Quantizer};
 use input::{Frame, VideoIn};
 use pool::Pool;
@@ -365,6 +367,22 @@ fn run(args: &Args) -> io::Result<()> {
     // bytes per pixel on noisy content, to a modest transient.
     let batch_cap = 2 * nthreads;
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Frame)>(batch_cap);
+    // Frames as they arrive, and as opaque RGBA is kept after pass 1.
+    let in_arena = FrameArena::new(match meta.chroma {
+        Some(c) => c.frame_bytes(w, h),
+        None => w * h * 4,
+    });
+    let rgb_arena = FrameArena::new(w * h * 3);
+    // RGBA buffers whose frame has been packed, for the reader to fill
+    // again instead of a fresh one.
+    let spare: Mutex<Vec<FrameBuf>> = Mutex::new(Vec::new());
+    let recycle = |rgba: FrameBuf| {
+        // The reader has no use for the RGBA that a prefilter made of a
+        // Y4M frame: its own frames are smaller, and it fills what it gets.
+        if meta.chroma.is_none() {
+            spare.lock().unwrap().push(rgba);
+        }
+    };
     const BUCKETS: usize = 256;
     /// Most rows a strip task covers: 32 rows of 480 px is ~60 KiB of
     /// source per frame, which stays cache-resident from one frame's
@@ -395,7 +413,7 @@ fn run(args: &Args) -> io::Result<()> {
     // has no stored RGB, its rows converted to colour keys.
     let mut since: Vec<u32> = Vec::new();
     let mut modes: Vec<palette::StripMode> = Vec::new();
-    let mut prev_raw: Option<Vec<u8>> = None;
+    let mut prev_raw: Option<FrameBuf> = None;
     let mut prev_keys: Vec<u32> = Vec::new();
     let mut seen = 0usize;
     // Rows per strip. A strip walks its rows through the whole batch, so
@@ -408,6 +426,7 @@ fn run(args: &Args) -> io::Result<()> {
     let sort_runs = nthreads > 1;
     let (read_res, mut indexed_frames, any_alpha) = std::thread::scope(|scope| {
         let meta_ref = &meta;
+        let (in_arena_ref, spare_ref) = (&in_arena, &spare);
         let hold = args.hold;
         // The prefilters are opt-in. (--dither auto once implied --smooth 16
         // so its gate saw a denoised map; that inflated exact-palette
@@ -466,19 +485,17 @@ fn run(args: &Args) -> io::Result<()> {
             // fresh buffer for each frame, not copying into it. A helper
             // thread allocates and first-touches the buffers a few frames
             // ahead so the reader only does the read.
-            let fsize = if is_y4m {
-                meta_ref.chroma.unwrap().frame_bytes(w, h)
-            } else {
-                w * h * 4
-            };
-            let (btx, brx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-            let prefault = std::thread::spawn(move || loop {
-                // Deliberately not `vec![0; fsize]`: that is calloc, whose
-                // pages stay unmapped until first written, i.e. the fault
-                // would land on the reader after all. Storing the zeros
-                // is the first touch we want here.
-                let v: Vec<u8> = zeroed_by_writing(fsize, 0);
-                if btx.send(v).is_err() {
+            // A buffer whose frame has since been packed to RGB is as good
+            // as a fresh one, and already touched.
+            let (btx, brx) = std::sync::mpsc::sync_channel::<FrameBuf>(4);
+            let prefault = scope.spawn(move || loop {
+                let recycled = spare_ref.lock().unwrap().pop();
+                let buf = recycled.unwrap_or_else(|| {
+                    let mut buf = in_arena_ref.alloc();
+                    bigmem::touch_fresh(&mut buf);
+                    buf
+                });
+                if btx.send(buf).is_err() {
                     break;
                 }
             });
@@ -537,7 +554,7 @@ fn run(args: &Args) -> io::Result<()> {
                         for (y, row) in rgba.chunks_mut(w * 4).enumerate() {
                             src.fill_row(y, row);
                         }
-                        f = Frame::Rgba(rgba);
+                        f = Frame::Rgba(rgba.into());
                     }
                     if smooth > 0 {
                         let buf = match &mut f {
@@ -597,8 +614,8 @@ fn run(args: &Args) -> io::Result<()> {
                                 Frame::Yuv(_) => unreachable!("the pool converts Y4M frames"),
                             };
                             if next == 0 {
-                                held_prev = buf.clone();
-                                raw_prev = buf.clone();
+                                held_prev = buf.to_vec();
+                                raw_prev = buf.to_vec();
                                 held_mean = buf
                                     .iter()
                                     .map(|&v| (v as i16) << input::hold::MEAN_SHIFT)
@@ -736,7 +753,7 @@ fn run(args: &Args) -> io::Result<()> {
                 let bufs: Vec<&[u8]> = batch
                     .iter()
                     .map(|(_, f)| match f {
-                        Frame::Rgba(b) => b.as_slice(),
+                        Frame::Rgba(b) => &b[..],
                         _ => unreachable!("pass 1 sees frames as they were read"),
                     })
                     .collect();
@@ -772,26 +789,46 @@ fn run(args: &Args) -> io::Result<()> {
             // The scan just told us which RGBA frames use any
             // transparency; in one that doesn't, the alpha plane is a
             // constant and the frame can be packed to RGB for the rest of
-            // its (clip-long) life. The RGBA buffer is freed at once
+            // its (clip-long) life. The RGBA buffer goes back to the reader
             // (bar the batch's last, which the next batch compares
             // against), so the extra resident bytes are one frame per busy
             // worker, not one per clip.
             let last = batch.len() - 1;
-            let packed: Vec<(usize, Frame, Option<Vec<u8>>)> =
-                pool.map_into(batch, |_, k, (i, f)| match f {
-                    Frame::Rgba(rgba) if !frame_alpha[k] => {
-                        let rgb = Frame::Rgb(color::rgba_to_rgb(&rgba));
-                        (i, rgb, (k == last).then_some(rgba))
+            let opaque_rgba = |k: usize, f: &Frame| matches!(f, Frame::Rgba(_)) && !frame_alpha[k];
+            let n = (0..)
+                .zip(&batch)
+                .filter(|(k, (_, f))| opaque_rgba(*k, f))
+                .count();
+            let mut fresh = rgb_arena.alloc_many(n, pool).into_iter();
+            let batch: Vec<(usize, Frame, Option<FrameBuf>)> = (0..)
+                .zip(batch)
+                .map(|(k, (i, f))| {
+                    let rgb = opaque_rgba(k, &f).then(|| fresh.next().unwrap());
+                    (i, f, rgb)
+                })
+                .collect();
+            let packed: Vec<(usize, Frame, Option<FrameBuf>)> =
+                pool.map_into(batch, |_, k, (i, f, rgb)| match (f, rgb) {
+                    (Frame::Rgba(rgba), Some(mut rgb)) => {
+                        color::rgba_to_rgb(&rgba, &mut rgb);
+                        let keep = if k == last {
+                            Some(rgba)
+                        } else {
+                            recycle(rgba);
+                            None
+                        };
+                        (i, Frame::Rgb(rgb), keep)
                     }
-                    Frame::Rgba(rgba) => {
-                        let keep = (k == last).then(|| rgba.clone());
+                    (Frame::Rgba(rgba), None) => {
+                        let keep = (k == last).then(|| rgba.to_vec().into());
                         (i, Frame::Rgba(rgba), keep)
                     }
-                    other => (i, other, None),
+                    (other, _) => (i, other, None),
                 });
             for (i, f, keep) in packed {
                 frames.push((i, f));
                 if keep.is_some() {
+                    prev_raw.take().into_iter().for_each(&recycle);
                     prev_raw = keep;
                 }
             }
@@ -841,6 +878,7 @@ fn run(args: &Args) -> io::Result<()> {
         )
     });
     let (nread, t_smooth, t_hold, hold_mean_t, reader_times) = read_res?;
+    drop((spare, in_arena, rgb_arena));
     if indexed_frames.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -883,10 +921,11 @@ fn run(args: &Args) -> io::Result<()> {
     let entries = palette::maybe_fold(entries);
     let n_folded = entries.len();
     let t_cut_start = Instant::now();
-    let mut colors = palette::median_cut(entries.clone(), args.colors - 1);
+    let labs = palette::entry_labs(&entries);
+    let mut colors = palette::median_cut(&entries, &labs, args.colors - 1);
     let t_cut = t_cut_start.elapsed();
     let t_lloyd_start = Instant::now();
-    palette::refine_lloyd(&mut colors, &entries, palette::LLOYD_ITERS);
+    palette::refine_lloyd(&mut colors, &entries, &labs, palette::LLOYD_ITERS);
     let t_lloyd = t_lloyd_start.elapsed();
     let trans_idx = colors.len() as u8;
     let slots = colors.len() + 1;
@@ -1035,43 +1074,68 @@ fn run(args: &Args) -> io::Result<()> {
         }
         let t_quant_start = args.stats.then(Instant::now);
         {
-            let scale_slots: Vec<Option<&mut Vec<u8>>> = if scaled_lossy {
-                scale_block[..cn].iter_mut().map(Some).collect()
-            } else {
-                (0..cn).map(|_| None).collect()
-            };
-            /// One frame's quantize work: source frame, its index buffer,
-            /// and its lossy scale map when `--lossy` needs one.
-            type QuantJob<'a> = (Frame, &'a mut Vec<u8>, Option<&'a mut Vec<u8>>);
-            let jobs: Vec<QuantJob> = chunk
-                .into_iter()
-                .zip(idx_block[..cn].iter_mut())
-                .zip(scale_slots)
-                .map(|((f, idx), scale)| (f, idx, scale))
-                .collect();
-            pool.for_each_into(jobs, |wi, _, (f, idx, scale)| {
-                let mut scratch = worker_ctx[wi]
-                    .quant
-                    .get_or_init(|| {
-                        Mutex::new(if nearest.uses_shared_cache() {
-                            dither::QuantScratch::new_shared(w)
-                        } else {
-                            dither::QuantScratch::new(w, nthreads)
-                        })
+            // A worker's scratch, built by the worker.
+            let scratch = |wi: usize| {
+                let build = || {
+                    Mutex::new(if nearest.uses_shared_cache() {
+                        dither::QuantScratch::new_shared(w)
+                    } else {
+                        dither::QuantScratch::new(w, nthreads)
                     })
-                    .lock()
-                    .unwrap();
-                let src = color::RowSource::new(&f, w, h, meta.chroma);
-                quant.quantize(
-                    &src,
-                    w,
-                    h,
-                    args.dither,
-                    &mut scratch,
-                    idx,
-                    scale.map(|v| v.as_mut_slice()),
-                );
-            });
+                };
+                let quant: &Mutex<_> = worker_ctx[wi].quant.get_or_init(build);
+                quant.lock().unwrap()
+            };
+            let scales = &mut scale_block[..if scaled_lossy { cn } else { 0 }];
+            if let (Dither::Auto, Some(band), false) = (args.dither, &band, quant.exact_palette) {
+                // `auto` goes strip by strip, each strip through a run of
+                // consecutive frames: what did not change from one frame
+                // to the next is carried over. Which tiles to dither is
+                // known once a whole frame has its nearest colours.
+                let srcs: Vec<color::RowSource> = chunk
+                    .iter()
+                    .map(|f| color::RowSource::new(f, w, h, meta.chroma))
+                    .collect();
+                let live = nearest_strips(pool, &quant, band, &srcs, &mut idx_block[..cn], w, h);
+                let jobs = strip_jobs(pool, &mut idx_block[..cn], scales, w, h);
+                pool.for_each_into(jobs, |wi, _, mut job| {
+                    let frames = job.at..job.at + job.idx.len();
+                    quant.dither_strip(
+                        &srcs[frames.clone()],
+                        &mut job.idx,
+                        &mut job.scale,
+                        &live[frames],
+                        job.y0,
+                        w,
+                        &mut scratch(wi),
+                    );
+                });
+            } else {
+                /// One frame's quantize work: source frame, its index buffer,
+                /// and its lossy scale map when `--lossy` needs one.
+                type QuantJob<'a> = (Frame, &'a mut Vec<u8>, Option<&'a mut Vec<u8>>);
+                let scales = scales
+                    .iter_mut()
+                    .map(Some)
+                    .chain(std::iter::repeat_with(|| None));
+                let jobs: Vec<QuantJob> = chunk
+                    .into_iter()
+                    .zip(idx_block[..cn].iter_mut())
+                    .zip(scales)
+                    .map(|((f, idx), scale)| (f, idx, scale))
+                    .collect();
+                pool.for_each_into(jobs, |wi, _, (f, idx, scale)| {
+                    quant.quantize(
+                        &color::RowSource::new(&f, w, h, meta.chroma),
+                        w,
+                        h,
+                        args.dither,
+                        &mut scratch(wi),
+                        idx,
+                        scale.map(|v| v.as_mut_slice()),
+                    );
+                });
+            }
         }
         if let Some(t) = t_quant_start {
             t_quant += t.elapsed();
@@ -1181,6 +1245,100 @@ fn run(args: &Args) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// One strip of rows, a row of tiles high, through a run of consecutive
+/// frames: `--dither auto`'s unit of work.
+struct StripJob<'a> {
+    /// The run's first frame.
+    at: usize,
+    /// The strip's first row.
+    y0: usize,
+    /// The strip's rows in each frame: indices, and lossy scales if there
+    /// are any.
+    idx: Vec<&'a mut [u8]>,
+    scale: Vec<&'a mut [u8]>,
+}
+
+/// Cut a block of frames into strips: all of the first run of frames, top
+/// to bottom, then the next run.
+fn strip_jobs<'a>(
+    pool: &Pool,
+    idx: &'a mut [Vec<u8>],
+    scale: &'a mut [Vec<u8>],
+    w: usize,
+    h: usize,
+) -> Vec<StripJob<'a>> {
+    const ROWS: usize = dither::BandGate::TILE;
+    /// Fewest frames worth a task: the first of each is computed in full.
+    const MIN_FRAMES: usize = 8;
+    // Split the strips in time as well when they are too few to keep the
+    // workers evenly busy.
+    let strips = h.div_ceil(ROWS);
+    let runs = (6 * pool.threads())
+        .div_ceil(strips)
+        .min(idx.len() / MIN_FRAMES)
+        .max(1);
+    let run_len = idx.len().div_ceil(runs);
+    let mut jobs: Vec<StripJob> = Vec::with_capacity(runs * strips);
+    for at in (0..idx.len()).step_by(run_len) {
+        jobs.extend((0..strips).map(|s| StripJob {
+            at,
+            y0: s * ROWS,
+            idx: Vec::with_capacity(run_len),
+            scale: Vec::new(),
+        }));
+    }
+    for (i, frame) in idx.iter_mut().enumerate() {
+        let run = jobs[i / run_len * strips..].iter_mut();
+        run.zip(frame.chunks_mut(ROWS * w))
+            .for_each(|(job, rows)| job.idx.push(rows));
+    }
+    for (i, frame) in scale.iter_mut().enumerate() {
+        let run = jobs[i / run_len * strips..].iter_mut();
+        run.zip(frame.chunks_mut(ROWS * w))
+            .for_each(|(job, rows)| job.scale.push(rows));
+    }
+    jobs
+}
+
+/// The first half of `--dither auto` for a block of frames: fill `idx` with
+/// each frame's nearest colours and return each frame's tiles to dither
+/// (see `Quantizer::nearest_strip` and `Quantizer::live_tiles`).
+fn nearest_strips(
+    pool: &Pool,
+    quant: &Quantizer,
+    band: &dither::BandGate,
+    srcs: &[color::RowSource],
+    idx: &mut [Vec<u8>],
+    w: usize,
+    h: usize,
+) -> Vec<Vec<u8>> {
+    let jobs = strip_jobs(pool, idx, &mut [], w, h);
+    let parts: Vec<(usize, usize, Vec<u32>)> = {
+        // one scratch per worker, built where it is used
+        let scratch: Vec<Mutex<Option<dither::StripScratch>>> =
+            (0..pool.threads()).map(|_| Mutex::new(None)).collect();
+        pool.map_into(jobs, |wi, _, mut job| {
+            let mut scratch = scratch[wi].lock().unwrap();
+            let scratch = scratch.get_or_insert_with(|| dither::StripScratch::new(w));
+            let n = job.idx.len();
+            let srcs = &srcs[job.at..job.at + n];
+            let counts = quant.nearest_strip(srcs, &mut job.idx, job.y0, w, h, scratch, band);
+            (job.at, n, counts)
+        })
+    };
+    // A strip is one row of tiles, and a run's strips are in order.
+    let mut counts: Vec<Vec<u32>> = vec![Vec::new(); srcs.len()];
+    for (at, n, part) in parts {
+        for (frame, tiles) in counts[at..].iter_mut().zip(part.chunks(part.len() / n)) {
+            frame.extend_from_slice(tiles);
+        }
+    }
+    counts
+        .iter()
+        .map(|counts| Quantizer::live_tiles(counts, w, h, band))
+        .collect()
 }
 
 /// `vec![zero; n]`, except that the zeros are stored rather than asked

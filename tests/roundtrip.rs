@@ -446,6 +446,34 @@ fn y4m_prefilters_convert_and_hold() {
 /// to hide, so every dither mode must reproduce it exactly — including
 /// `bayer`, whose threshold offset would otherwise push closely spaced
 /// grays onto their neighbors (the shape of any soft gradient).
+/// Long enough for frame buffers to be used again: a prefilter turns Y4M
+/// frames into RGBA, whose buffers are not the size the reader needs.
+#[test]
+fn y4m_prefilters_read_every_frame_of_a_longer_clip() {
+    let (w, h, n) = (64usize, 48usize, 60usize);
+    let mut y4m = format!("YUV4MPEG2 W{w} H{h} F25:1 C420\n").into_bytes();
+    for i in 0..n {
+        y4m.extend_from_slice(b"FRAME\n");
+        // a flat grey per frame, far enough apart for no hold to join them
+        y4m.extend(std::iter::repeat_n(
+            if i % 2 == 0 { 60u8 } else { 180 },
+            w * h,
+        ));
+        y4m.extend(std::iter::repeat_n(128u8, w * h / 2));
+    }
+    let run = |t: &str| run_weft(&["--hold", "12", "--smooth", "4", "--threads", t], &y4m);
+    let gif = run("1");
+    let dec = decode_gif(&gif);
+    assert_eq!(dec.frames.len(), n);
+    for (i, f) in dec.frames.iter().enumerate() {
+        let (a, b) = (f.0[0], if i % 2 == 0 { 51u8 } else { 191 });
+        assert!(a.abs_diff(b) <= 2, "frame {i}: {a}, not {b}");
+    }
+    for t in ["2", "3", "8"] {
+        assert!(run(t) == gif, "{t} threads");
+    }
+}
+
 #[test]
 fn bayer_is_lossless_on_exact_palette() {
     let (w, h, n) = (32usize, 32usize, 4usize);
