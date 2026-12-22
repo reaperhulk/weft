@@ -1100,8 +1100,9 @@ struct Box_ {
 const PAR_BOX: usize = 1 << 16;
 const BOX_CHUNK: usize = 8192;
 
-fn make_box(bins: &[HBin], start: usize, len: usize) -> Box_ {
-    let slice = &bins[start..start + len];
+/// The box covering `slice`, which begins at `start` in the bin array.
+fn make_box(slice: &[HBin], start: usize) -> Box_ {
+    let len = slice.len();
     #[derive(Clone, Copy)]
     struct Moments {
         count: u64,
@@ -1378,8 +1379,102 @@ fn weighted_split(
     }
 }
 
+/// Each histogram entry's colour in OkLab, in entry order.
+pub fn entry_labs(entries: &[(u32, u32)]) -> Vec<[f32; 3]> {
+    let cv = LabConverter::new();
+    pool::global().map(entries.len(), |_, i| {
+        let c = entries[i].0;
+        cv.srgb_to_oklab((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    })
+}
+
+/// One box to split: its bins, and the same stretch of each scratch array.
+struct SplitJob<'a> {
+    bins: &'a mut [HBin],
+    scratch: &'a mut [HBin],
+    keys: &'a mut [u64],
+    counts: &'a mut [u32],
+    tkeys: &'a mut [u64],
+    tcounts: &'a mut [u32],
+}
+
+/// The `(start, len)` stretches of `v`, which must be ascending and
+/// disjoint.
+fn carve<'a, T>(mut v: &'a mut [T], ranges: &[(usize, usize)]) -> Vec<&'a mut [T]> {
+    let mut at = 0;
+    ranges
+        .iter()
+        .map(|&(start, len)| {
+            let (_, rest) = std::mem::take(&mut v).split_at_mut(start - at);
+            let (piece, rest) = rest.split_at_mut(len);
+            v = rest;
+            at = start + len;
+            piece
+        })
+        .collect()
+}
+
+/// Split a box at the count-weighted median of its cut axis, reordering
+/// its bins so each half is contiguous.
+fn split_box(b: &Box_, job: SplitJob) -> (Box_, Box_) {
+    let SplitJob {
+        bins,
+        scratch,
+        keys,
+        counts,
+        tkeys,
+        tcounts,
+    } = job;
+    let (len, axis) = (b.len, b.cut_axis);
+    // Count-weighted median split (>=1 color on each side), located by
+    // selection over packed keys instead of sorting the box. The srgb
+    // tiebreak in the key gives a total order, so the split set is
+    // exactly what the old full sort produced.
+    let median = b.count.div_ceil(2);
+    for ((k, c), b) in keys.iter_mut().zip(counts.iter_mut()).zip(bins.iter()) {
+        *k = axis_key(b, axis);
+        *c = b.count;
+    }
+    let (s, kbound) = weighted_split(keys, counts, tkeys, tcounts, median);
+    let (split, kbound) = if s >= len {
+        // Boundary would be the whole box (its max-key color holds half
+        // the weight): clamp to len-1 like the sorted scan did, i.e.
+        // split just below the maximum key (= at the second-largest).
+        let mut k1 = 0u64;
+        let mut k2 = 0u64;
+        for b in bins.iter() {
+            let k = axis_key(b, axis);
+            if k > k1 {
+                k2 = k1;
+                k1 = k;
+            } else if k > k2 {
+                k2 = k;
+            }
+        }
+        (len - 1, k2)
+    } else {
+        (s, kbound)
+    };
+    // Stable partition around the boundary key: both halves keep the
+    // canonical srgb order, so downstream sums stay deterministic.
+    let mut lo = 0usize;
+    let mut hi = split;
+    for b in bins.iter() {
+        let left = axis_key(b, axis) <= kbound;
+        let dst = if left { lo } else { hi };
+        scratch[dst] = *b;
+        lo += left as usize;
+        hi += !left as usize;
+    }
+    debug_assert_eq!(lo, split);
+    bins.copy_from_slice(scratch);
+    let (l, r) = bins.split_at(split);
+    (make_box(l, b.start), make_box(r, b.start + split))
+}
+
 /// Variance median cut over exact colors. Returns at most `max_colors`.
-pub fn median_cut(mut entries: Vec<(u32, u32)>, max_colors: usize) -> Vec<[u8; 3]> {
+/// `labs` holds each entry's OkLab value (see [`entry_labs`]).
+pub fn median_cut(entries: &[(u32, u32)], labs: &[[f32; 3]], max_colors: usize) -> Vec<[u8; 3]> {
     if entries.is_empty() {
         return vec![[0, 0, 0]];
     }
@@ -1390,22 +1485,29 @@ pub fn median_cut(mut entries: Vec<(u32, u32)>, max_colors: usize) -> Vec<[u8; 3
             .map(|&(c, _)| [(c >> 16) as u8, (c >> 8) as u8, c as u8])
             .collect();
     }
-    let cv = LabConverter::new();
     // Canonicalize the entries order (histogram layout depends on merge
     // order): boxes are only partitioned below, never sorted, so this
     // initial srgb order is what makes every later float sum — and thus
-    // the palette — independent of thread scheduling. (Near-free for
-    // callers that already sorted, e.g. the exact histogram path.)
+    // the palette — independent of thread scheduling. Callers that already
+    // sorted, e.g. the exact histogram path, skip straight past it.
     let pool = pool::global();
-    pool::sort_entries(pool, &mut entries);
-    let mut bins: Vec<HBin> = pool.map(entries.len(), |_, i| {
-        let (c, n) = entries[i];
-        HBin {
-            count: n,
-            srgb: c,
-            lab: cv.srgb_to_oklab((c >> 16) as u8, (c >> 8) as u8, c as u8),
-        }
-    });
+    let bin = |&(srgb, count): &(u32, u32), &lab: &[f32; 3]| HBin { count, srgb, lab };
+    let mut bins: Vec<HBin> = if entries.is_sorted() {
+        entries
+            .iter()
+            .zip(labs)
+            .map(|(e, lab)| bin(e, lab))
+            .collect()
+    } else {
+        let mut sorted = entries.to_vec();
+        pool::sort_entries(pool, &mut sorted);
+        let labs = entry_labs(&sorted);
+        sorted
+            .iter()
+            .zip(&labs)
+            .map(|(e, lab)| bin(e, lab))
+            .collect()
+    };
 
     let n = bins.len();
     let mut sel_keys: Vec<u64> = vec![0; n];
@@ -1413,81 +1515,91 @@ pub fn median_cut(mut entries: Vec<(u32, u32)>, max_colors: usize) -> Vec<[u8; 3
     let mut tmp_keys: Vec<u64> = vec![0; n];
     let mut tmp_counts: Vec<u32> = vec![0; n];
     let mut part_scratch: Vec<HBin> = vec![bins[0]; n];
-    let mut boxes: Vec<Box_> = vec![make_box(&bins, 0, n)];
+    // The cut is greedy: always split the box with the largest score. What
+    // splitting a box produces depends on that box alone, though, so boxes
+    // the greedy order will reach later can be split ahead of time, in
+    // parallel, and the order replayed over the finished pieces. A box's
+    // score bounds its children's, so the current leaders are all but
+    // certain to be wanted; a split the replay never reaches only reorders
+    // bins inside a box, and the box's own sums are already taken.
+    struct Node {
+        bx: Box_,
+        /// Its two halves, once split; `None` again once replayed.
+        halves: Option<Box<(Node, Node)>>,
+    }
+    let mut boxes: Vec<Node> = vec![Node {
+        bx: make_box(&bins, 0),
+        halves: None,
+    }];
+    let ahead = if pool.threads() > 1 {
+        4 * pool.threads()
+    } else {
+        1
+    };
     while boxes.len() < max_colors {
         let mut best: Option<usize> = None;
         for (i, b) in boxes.iter().enumerate() {
-            if b.len > 1 && (best.is_none() || b.cut_score > boxes[best.unwrap()].cut_score) {
+            if b.bx.len > 1
+                && (best.is_none() || b.bx.cut_score > boxes[best.unwrap()].bx.cut_score)
+            {
                 best = Some(i);
             }
         }
         let Some(bi) = best else { break };
-        let (start, len, axis, total) = {
-            let b = &boxes[bi];
-            (b.start, b.len, b.cut_axis, b.count)
-        };
-        let slice = &mut bins[start..start + len];
-        // Count-weighted median split (>=1 color on each side), located by
-        // selection over packed keys instead of sorting the box. The srgb
-        // tiebreak in the key gives a total order, so the split set is
-        // exactly what the old full sort produced.
-        let median = total.div_ceil(2);
-        for ((k, c), b) in sel_keys[..len]
-            .iter_mut()
-            .zip(&mut sel_counts[..len])
-            .zip(slice.iter())
-        {
-            *k = axis_key(b, axis);
-            *c = b.count;
+        if let Some(halves) = boxes[bi].halves.take() {
+            let (left, right) = *halves;
+            boxes[bi] = left;
+            boxes.push(right);
+            continue;
         }
-        let (s, kbound) = weighted_split(
-            &mut sel_keys[..len],
-            &mut sel_counts[..len],
-            &mut tmp_keys[..len],
-            &mut tmp_counts[..len],
-            median,
-        );
-        let (split, kbound) = if s >= len {
-            // Boundary would be the whole box (its max-key color holds half
-            // the weight): clamp to len-1 like the sorted scan did, i.e.
-            // split just below the maximum key (= at the second-largest).
-            let mut k1 = 0u64;
-            let mut k2 = 0u64;
-            for b in slice.iter() {
-                let k = axis_key(b, axis);
-                if k > k1 {
-                    k2 = k1;
-                    k1 = k;
-                } else if k > k2 {
-                    k2 = k;
-                }
-            }
-            (len - 1, k2)
+        // Not split yet: do it now, along with the next-highest scores.
+        let mut todo: Vec<usize> = (0..boxes.len())
+            .filter(|&i| boxes[i].bx.len > 1 && boxes[i].halves.is_none())
+            .collect();
+        // stable, so `bi` (the first of the highest) stays in front
+        todo.sort_by(|&a, &b| boxes[b].bx.cut_score.total_cmp(&boxes[a].bx.cut_score));
+        todo.truncate(ahead.min(max_colors - boxes.len()));
+        debug_assert!(todo.contains(&bi));
+        todo.sort_unstable_by_key(|&i| boxes[i].bx.start);
+        let ranges: Vec<(usize, usize)> = todo
+            .iter()
+            .map(|&i| (boxes[i].bx.start, boxes[i].bx.len))
+            .collect();
+        let jobs: Vec<SplitJob> = carve(&mut bins, &ranges)
+            .into_iter()
+            .zip(carve(&mut part_scratch, &ranges))
+            .zip(carve(&mut sel_keys, &ranges))
+            .zip(carve(&mut sel_counts, &ranges))
+            .zip(carve(&mut tmp_keys, &ranges))
+            .zip(carve(&mut tmp_counts, &ranges))
+            .map(
+                |(((((bins, scratch), keys), counts), tkeys), tcounts)| SplitJob {
+                    bins,
+                    scratch,
+                    keys,
+                    counts,
+                    tkeys,
+                    tcounts,
+                },
+            )
+            .collect();
+        let done: Vec<(Box_, Box_)> = if let [_] = jobs[..] {
+            // A lone box (the first cut, or one thread) is split out here,
+            // where summing a large one can still use the pool.
+            let job = jobs.into_iter().next().unwrap();
+            vec![split_box(&boxes[todo[0]].bx, job)]
         } else {
-            (s, kbound)
+            pool.map_into(jobs, |_, k, job| split_box(&boxes[todo[k]].bx, job))
         };
-        // Stable partition around the boundary key: both halves keep the
-        // canonical srgb order, so downstream sums stay deterministic.
-        let scratch = &mut part_scratch[..len];
-        let mut lo = 0usize;
-        let mut hi = split;
-        for b in slice.iter() {
-            let left = axis_key(b, axis) <= kbound;
-            let dst = if left { lo } else { hi };
-            scratch[dst] = *b;
-            lo += left as usize;
-            hi += !left as usize;
+        for (i, (left, right)) in todo.into_iter().zip(done) {
+            let leaf = |bx| Node { bx, halves: None };
+            boxes[i].halves = Some(Box::new((leaf(left), leaf(right))));
         }
-        debug_assert_eq!(lo, split);
-        slice.copy_from_slice(scratch);
-        let right = make_box(&bins, start + split, len - split);
-        boxes[bi] = make_box(&bins, start, split);
-        boxes.push(right);
     }
 
     boxes
         .iter()
-        .map(|bx| {
+        .map(|Node { bx, .. }| {
             let slice = &bins[bx.start..bx.start + bx.len];
             // A box that collapsed to one distinct color must reproduce it
             // exactly — the f32 Lab->sRGB roundtrip can drift by ±1, and in
@@ -1531,12 +1643,18 @@ pub const LLOYD_ITERS: usize = 3;
 ///
 /// The assignment is a brute-force SIMD scan of the palette per entry
 /// (`cell_distances`) on OkLab values computed once, run in parallel
-/// chunks; no nearest map is built until the palette is final.
+/// chunks; no nearest map is built until the palette is final. `labs` holds
+/// each entry's OkLab value (see [`entry_labs`]).
 /// Per-chunk Lloyd accumulators: OkLab sums, weights, and the dominant
 /// (count, colour) per palette slot.
 type LloydPartial = (Vec<[f64; 3]>, Vec<u64>, Vec<(u32, u32)>);
 
-pub fn refine_lloyd(colors: &mut [[u8; 3]], entries: &[(u32, u32)], iters: usize) {
+pub fn refine_lloyd(
+    colors: &mut [[u8; 3]],
+    entries: &[(u32, u32)],
+    labs: &[[f32; 3]],
+    iters: usize,
+) {
     if iters == 0 || entries.len() <= colors.len() {
         return;
     }
@@ -1544,10 +1662,6 @@ pub fn refine_lloyd(colors: &mut [[u8; 3]], entries: &[(u32, u32)], iters: usize
     let level = crate::simdops::level();
     let n = colors.len();
     let pool = pool::global();
-    let labs: Vec<[f32; 3]> = pool.map(entries.len(), |_, i| {
-        let c = entries[i].0;
-        cv.srgb_to_oklab((c >> 16) as u8, (c >> 8) as u8, c as u8)
-    });
     for _ in 0..iters {
         let pal_lab: Vec<[f32; 3]> = colors
             .iter()
@@ -2184,6 +2298,42 @@ impl NearestMap {
         idx
     }
 
+    /// Each pixel's address in the shared cache. Distinct colors have
+    /// distinct addresses.
+    pub fn source_keys(&self, level: fearless_simd::Level, rgba: &[u8], keys: &mut [u32]) {
+        debug_assert!(self.uses_shared_cache());
+        if self.tiled {
+            crate::simdops::source_keys_rgba(level, rgba, keys);
+        } else {
+            for (key, px) in keys.iter_mut().zip(rgba.as_chunks::<4>().0) {
+                *key = u32::from_be_bytes(*px) >> 8;
+            }
+        }
+    }
+
+    /// Look up the pixels listed in `changed` by their [`Self::source_keys`]
+    /// and store their indices. Returns whether any index is a new one.
+    pub fn source_changed(
+        &self,
+        rgba: &[u8],
+        keys: &[u32],
+        changed: &[u16],
+        out: &mut [u8],
+    ) -> bool {
+        let px = rgba.as_chunks::<4>().0;
+        let mut diff = 0u8;
+        for (n, &i) in changed.iter().enumerate() {
+            if let Some(&next) = changed.get(n + 8) {
+                prefetch_index(&self.shared, keys[next as usize] as usize);
+            }
+            let i = i as usize;
+            let idx = self.source_index(keys[i], || [px[i][0], px[i][1], px[i][2]]);
+            diff |= idx ^ out[i];
+            out[i] = idx;
+        }
+        diff != 0
+    }
+
     /// Stage addresses once; cache hits need neither RGB decoding nor a palette load.
     pub fn source_row(
         &self,
@@ -2192,7 +2342,7 @@ impl NearestMap {
         keys: &mut [u32],
         out: &mut [u8],
     ) {
-        crate::simdops::source_keys_rgba(level, rgba, keys);
+        self.source_keys(level, rgba, keys);
         assert_eq!(keys.len(), out.len());
         assert_eq!(rgba.len(), out.len() * 4);
         for (i, (&key, dest)) in keys.iter().zip(out).enumerate() {
@@ -2781,6 +2931,10 @@ mod tests {
         assert_eq!(hist.entries(), single.entries());
     }
 
+    fn cut(entries: &[(u32, u32)], max_colors: usize) -> Vec<[u8; 3]> {
+        median_cut(entries, &entry_labs(entries), max_colors)
+    }
+
     fn hist_from_frame(frame: &[u8]) -> Vec<(u32, u32)> {
         let mut h = ColorHist::new();
         accumulate_frame(&mut h, frame, &mut Vec::new());
@@ -2798,7 +2952,7 @@ mod tests {
         .iter()
         .flat_map(|p| p.iter().copied())
         .collect();
-        let mut pal = median_cut(hist_from_frame(&frame), 255);
+        let mut pal = cut(&hist_from_frame(&frame), 255);
         pal.sort();
         assert_eq!(pal, vec![[0, 0, 255], [0, 255, 0], [255, 0, 0]]);
     }
@@ -2897,7 +3051,7 @@ mod tests {
             .iter()
             .flat_map(|p| p.iter().copied())
             .collect();
-        let pal = median_cut(hist_from_frame(&frame), 255);
+        let pal = cut(&hist_from_frame(&frame), 255);
         assert_eq!(pal.len(), 2);
         let nm = NearestMap::build(&pal);
         assert_ne!(nm.lookup(10, 10, 10), nm.lookup(11, 11, 11));
@@ -2915,7 +3069,7 @@ mod tests {
             (0xD0D0D0, 1),
         ];
         let mut pal = [[0x08u8, 0x08, 0x08], [0xE0, 0xE0, 0xE0]];
-        refine_lloyd(&mut pal, &entries, 3);
+        refine_lloyd(&mut pal, &entries, &entry_labs(&entries), 3);
         // dark cluster: mean of 0x10/0x14/0x18 = 0x14 (within Lab roundtrip)
         assert!((pal[0][0] as i32 - 0x14).abs() <= 1, "{:?}", pal[0]);
         // bright cluster is 98% one colour: snaps to it exactly
@@ -2930,7 +3084,7 @@ mod tests {
             let g = (i / 64 * 4 % 256) as u8;
             frame.extend_from_slice(&[r, g, (i % 251) as u8, 255]);
         }
-        let pal = median_cut(hist_from_frame(&frame), 255);
+        let pal = cut(&hist_from_frame(&frame), 255);
         assert_eq!(pal.len(), 255);
     }
 

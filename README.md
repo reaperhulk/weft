@@ -398,6 +398,9 @@ mostly idles, it costs 13% less CPU than rayon did (see
    emits the Lab average of its colors. Boxes that collapse to (or are
    ≥99% dominated by) one exact color emit that color byte-exactly.
    Sources with ≤255 distinct colors skip straight to a lossless palette.
+   Which box splits next depends on every split before it, but how a box
+   splits does not, so the likeliest boxes are split ahead in parallel and
+   the greedy order is replayed over the results.
 3. **Exact nearest-color lookup** for quantized input uses one shared,
    collision-free RGB-indexed cache (16 MiB) instead of per-worker hash
    caches. Before quantization, classify the actual histogram colors, or
@@ -428,8 +431,14 @@ serial hash walk), and earlier per-pixel palette lookups (gather-bound). The sou
 classifier instead vectorizes queries that share a candidate list. Known follow-up: a
 radix sort on the cut axis inside median cut (mandel's remaining
 hotspot).
-4. **Quantize + dither, parallel per frame.** Blue-noise ordered dither
-   by default; `--dither sierra2` selects Sierra-2-4A error diffusion
+4. **Quantize + dither, parallel per frame**, or for `--dither auto`, the
+   default, per strip of 32 rows through a run of consecutive frames. Most
+   of a strip is usually what it was a frame earlier, so nearest colours
+   are looked up only for pixels that changed, contours are scored only in
+   rows whose indices did, and 64-pixel segments whose pixels, neighbours
+   and tile decisions are the same are copied from the previous frame's
+   dithered result (see [bench/frame-reuse.md](bench/frame-reuse.md)).
+   `--dither bluenoise` is ordered dither everywhere; `--dither sierra2` selects Sierra-2-4A error diffusion
    (ffmpeg's paletteuse default), which diffuses sRGB error with
    truncating division (an arithmetic shift would diffuse >100% of
    negative error and explode into noise). YUV→RGB conversion is fused
@@ -464,6 +473,9 @@ commands to fetch the corpus and benchmark changes.
 The follow-up [portable RGBA hill climb](bench/portable-hill-climb.md)
 records improvements to nearest-color cell geometry and GIF delta bounds,
 with another 2.9% throughput gain and correctness checks on both architectures.
+
+[Reusing the previous frame](bench/frame-reuse.md) records the latest
+round: `--dither auto` carried from frame to frame.
 
 [`docs/experiments.md`](docs/experiments.md) records optimisations that
 were implemented, measured and **rejected**, with the numbers that killed

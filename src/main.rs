@@ -883,10 +883,11 @@ fn run(args: &Args) -> io::Result<()> {
     let entries = palette::maybe_fold(entries);
     let n_folded = entries.len();
     let t_cut_start = Instant::now();
-    let mut colors = palette::median_cut(entries.clone(), args.colors - 1);
+    let labs = palette::entry_labs(&entries);
+    let mut colors = palette::median_cut(&entries, &labs, args.colors - 1);
     let t_cut = t_cut_start.elapsed();
     let t_lloyd_start = Instant::now();
-    palette::refine_lloyd(&mut colors, &entries, palette::LLOYD_ITERS);
+    palette::refine_lloyd(&mut colors, &entries, &labs, palette::LLOYD_ITERS);
     let t_lloyd = t_lloyd_start.elapsed();
     let trans_idx = colors.len() as u8;
     let slots = colors.len() + 1;
@@ -1035,43 +1036,68 @@ fn run(args: &Args) -> io::Result<()> {
         }
         let t_quant_start = args.stats.then(Instant::now);
         {
-            let scale_slots: Vec<Option<&mut Vec<u8>>> = if scaled_lossy {
-                scale_block[..cn].iter_mut().map(Some).collect()
-            } else {
-                (0..cn).map(|_| None).collect()
-            };
-            /// One frame's quantize work: source frame, its index buffer,
-            /// and its lossy scale map when `--lossy` needs one.
-            type QuantJob<'a> = (Frame, &'a mut Vec<u8>, Option<&'a mut Vec<u8>>);
-            let jobs: Vec<QuantJob> = chunk
-                .into_iter()
-                .zip(idx_block[..cn].iter_mut())
-                .zip(scale_slots)
-                .map(|((f, idx), scale)| (f, idx, scale))
-                .collect();
-            pool.for_each_into(jobs, |wi, _, (f, idx, scale)| {
-                let mut scratch = worker_ctx[wi]
-                    .quant
-                    .get_or_init(|| {
-                        Mutex::new(if nearest.uses_shared_cache() {
-                            dither::QuantScratch::new_shared(w)
-                        } else {
-                            dither::QuantScratch::new(w, nthreads)
-                        })
+            // A worker's scratch, built by the worker.
+            let scratch = |wi: usize| {
+                let build = || {
+                    Mutex::new(if nearest.uses_shared_cache() {
+                        dither::QuantScratch::new_shared(w)
+                    } else {
+                        dither::QuantScratch::new(w, nthreads)
                     })
-                    .lock()
-                    .unwrap();
-                let src = color::RowSource::new(&f, w, h, meta.chroma);
-                quant.quantize(
-                    &src,
-                    w,
-                    h,
-                    args.dither,
-                    &mut scratch,
-                    idx,
-                    scale.map(|v| v.as_mut_slice()),
-                );
-            });
+                };
+                let quant: &Mutex<_> = worker_ctx[wi].quant.get_or_init(build);
+                quant.lock().unwrap()
+            };
+            let scales = &mut scale_block[..if scaled_lossy { cn } else { 0 }];
+            if let (Dither::Auto, Some(band), false) = (args.dither, &band, quant.exact_palette) {
+                // `auto` goes strip by strip, each strip through a run of
+                // consecutive frames: what did not change from one frame
+                // to the next is carried over. Which tiles to dither is
+                // known once a whole frame has its nearest colours.
+                let srcs: Vec<color::RowSource> = chunk
+                    .iter()
+                    .map(|f| color::RowSource::new(f, w, h, meta.chroma))
+                    .collect();
+                let live = nearest_strips(pool, &quant, band, &srcs, &mut idx_block[..cn], w, h);
+                let jobs = strip_jobs(pool, &mut idx_block[..cn], scales, w, h);
+                pool.for_each_into(jobs, |wi, _, mut job| {
+                    let frames = job.at..job.at + job.idx.len();
+                    quant.dither_strip(
+                        &srcs[frames.clone()],
+                        &mut job.idx,
+                        &mut job.scale,
+                        &live[frames],
+                        job.y0,
+                        w,
+                        &mut scratch(wi),
+                    );
+                });
+            } else {
+                /// One frame's quantize work: source frame, its index buffer,
+                /// and its lossy scale map when `--lossy` needs one.
+                type QuantJob<'a> = (Frame, &'a mut Vec<u8>, Option<&'a mut Vec<u8>>);
+                let scales = scales
+                    .iter_mut()
+                    .map(Some)
+                    .chain(std::iter::repeat_with(|| None));
+                let jobs: Vec<QuantJob> = chunk
+                    .into_iter()
+                    .zip(idx_block[..cn].iter_mut())
+                    .zip(scales)
+                    .map(|((f, idx), scale)| (f, idx, scale))
+                    .collect();
+                pool.for_each_into(jobs, |wi, _, (f, idx, scale)| {
+                    quant.quantize(
+                        &color::RowSource::new(&f, w, h, meta.chroma),
+                        w,
+                        h,
+                        args.dither,
+                        &mut scratch(wi),
+                        idx,
+                        scale.map(|v| v.as_mut_slice()),
+                    );
+                });
+            }
         }
         if let Some(t) = t_quant_start {
             t_quant += t.elapsed();
@@ -1181,6 +1207,100 @@ fn run(args: &Args) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// One strip of rows, a row of tiles high, through a run of consecutive
+/// frames: `--dither auto`'s unit of work.
+struct StripJob<'a> {
+    /// The run's first frame.
+    at: usize,
+    /// The strip's first row.
+    y0: usize,
+    /// The strip's rows in each frame: indices, and lossy scales if there
+    /// are any.
+    idx: Vec<&'a mut [u8]>,
+    scale: Vec<&'a mut [u8]>,
+}
+
+/// Cut a block of frames into strips: all of the first run of frames, top
+/// to bottom, then the next run.
+fn strip_jobs<'a>(
+    pool: &Pool,
+    idx: &'a mut [Vec<u8>],
+    scale: &'a mut [Vec<u8>],
+    w: usize,
+    h: usize,
+) -> Vec<StripJob<'a>> {
+    const ROWS: usize = dither::BandGate::TILE;
+    /// Fewest frames worth a task: the first of each is computed in full.
+    const MIN_FRAMES: usize = 8;
+    // Split the strips in time as well when they are too few to keep the
+    // workers evenly busy.
+    let strips = h.div_ceil(ROWS);
+    let runs = (6 * pool.threads())
+        .div_ceil(strips)
+        .min(idx.len() / MIN_FRAMES)
+        .max(1);
+    let run_len = idx.len().div_ceil(runs);
+    let mut jobs: Vec<StripJob> = Vec::with_capacity(runs * strips);
+    for at in (0..idx.len()).step_by(run_len) {
+        jobs.extend((0..strips).map(|s| StripJob {
+            at,
+            y0: s * ROWS,
+            idx: Vec::with_capacity(run_len),
+            scale: Vec::new(),
+        }));
+    }
+    for (i, frame) in idx.iter_mut().enumerate() {
+        let run = jobs[i / run_len * strips..].iter_mut();
+        run.zip(frame.chunks_mut(ROWS * w))
+            .for_each(|(job, rows)| job.idx.push(rows));
+    }
+    for (i, frame) in scale.iter_mut().enumerate() {
+        let run = jobs[i / run_len * strips..].iter_mut();
+        run.zip(frame.chunks_mut(ROWS * w))
+            .for_each(|(job, rows)| job.scale.push(rows));
+    }
+    jobs
+}
+
+/// The first half of `--dither auto` for a block of frames: fill `idx` with
+/// each frame's nearest colours and return each frame's tiles to dither
+/// (see `Quantizer::nearest_strip` and `Quantizer::live_tiles`).
+fn nearest_strips(
+    pool: &Pool,
+    quant: &Quantizer,
+    band: &dither::BandGate,
+    srcs: &[color::RowSource],
+    idx: &mut [Vec<u8>],
+    w: usize,
+    h: usize,
+) -> Vec<Vec<u8>> {
+    let jobs = strip_jobs(pool, idx, &mut [], w, h);
+    let parts: Vec<(usize, usize, Vec<u32>)> = {
+        // one scratch per worker, built where it is used
+        let scratch: Vec<Mutex<Option<dither::StripScratch>>> =
+            (0..pool.threads()).map(|_| Mutex::new(None)).collect();
+        pool.map_into(jobs, |wi, _, mut job| {
+            let mut scratch = scratch[wi].lock().unwrap();
+            let scratch = scratch.get_or_insert_with(|| dither::StripScratch::new(w));
+            let n = job.idx.len();
+            let srcs = &srcs[job.at..job.at + n];
+            let counts = quant.nearest_strip(srcs, &mut job.idx, job.y0, w, h, scratch, band);
+            (job.at, n, counts)
+        })
+    };
+    // A strip is one row of tiles, and a run's strips are in order.
+    let mut counts: Vec<Vec<u32>> = vec![Vec::new(); srcs.len()];
+    for (at, n, part) in parts {
+        for (frame, tiles) in counts[at..].iter_mut().zip(part.chunks(part.len() / n)) {
+            frame.extend_from_slice(tiles);
+        }
+    }
+    counts
+        .iter()
+        .map(|counts| Quantizer::live_tiles(counts, w, h, band))
+        .collect()
 }
 
 /// `vec![zero; n]`, except that the zeros are stored rather than asked

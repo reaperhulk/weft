@@ -44,6 +44,14 @@ Read this before trusting any number you produce.
   worse has already shipped once and been reverted. Compare CAMBI only at
   equal `--lossy`: lossy LZW noise breaks up contours and lowers it.
 
+- **Which kernels run depends on more than "has AVX-512".**
+  `fearless_simd`'s AVX-512 level needs the Ice Lake extensions, so
+  Cascade Lake gets its AVX2 code, plus the hand-written AVX-512F kernels
+  in `src/simdops/x86.rs`. To measure for Cascade Lake on a newer CPU, pin
+  the level to `Avx2`. On the newer CPU itself the AVX-512 level measured
+  about 5% *slower* end to end than AVX2 at `59eac6f` (nearest map 1.57x),
+  which has not been followed up.
+
 ## Palette
 
 ### Wu's variance-minimising quantizer — rejected
@@ -95,6 +103,14 @@ Two follow-ups ran to separate the cause, both negative:
   to separate the objective from the machinery. Worse than either parent:
   banding-74f cmax 1.663, heavy-147f 0.836 mean / 1.145 max. So it is not
   the cut rule either.
+
+### Distance bounds in the Lloyd passes — rejected
+
+Hamerly-style bounds, to skip colours whose assignment provably cannot
+have changed since the last pass. The bound has to allow for the centroid
+that moved furthest, and in the three passes weft runs one always moves
+far: 1,097 of 8,693 colours were settled in the test case, and end to end
+there was no gain.
 
 ## The `--dither auto` gate
 
@@ -239,6 +255,30 @@ The run-redundancy and run-coalescing notes above describe the per-frame
 scan, which now only runs on strips whose content changes everywhere into
 long runs.
 
+Rejected in the frame-reuse round (4 vCPUs, Frinkiac corpus; see
+[`bench/frame-reuse.md`](../bench/frame-reuse.md)):
+
+- **Transparent huge pages** for frames and the shared nearest-colour
+  table (`MADV_HUGEPAGE` chunks, zeroed in parallel, RGBA buffers returned
+  to the reader). On a 4-vCPU VM it looked like the best part of the
+  round, taking wall time from about 0.91x to 0.84x of the baseline, and
+  still did with 16 encodes at once. In production-like use at high
+  concurrency it was **substantially slower** (reported on review; not
+  reproduced on the VM), so all of it was removed. Do not try this again
+  without a many-core machine running many encodes at once: a small VM
+  cannot show the contention.
+- **Returning buffers to the reader without the arena**, rejected for the
+  third time: 0.905x against 0.915x without at `--lossy 30 --hold 12`, but
+  0.940x against 0.899x at the defaults, and no better with several
+  encodes at once.
+- **Packing RGBA to RGB inside the counting tasks**, strip by strip while
+  the pixels are in cache, instead of in a parallel region of its own:
+  0.996x wall, 1.010x CPU (measured on top of the arena).
+- **Keeping the run buffers from batch to batch**: 1.001x wall. A first
+  version that also kept the `RunSink` behind a mutex made the phase 21%
+  *slower*, presumably because its running colour and count then live in
+  memory rather than registers. Keep the sink a local.
+
 ## Quantize
 
 **Landed** (#42): the nearest-colour memo cache is sized by dividing a
@@ -290,6 +330,14 @@ so the ~2% ceiling from lossless flexible parsing is not worth pursuing.
 principle to `probe()`, which is open-addressed linear probing over an
 L1-resident table — but probes measured at only 0.92 per DFS node, so
 that is not where the time is.
+
+**Bounding the lossy DFS by subtree height** — rejected. Every node knew
+the length of the longest string below it, so subtrees too shallow to beat
+the best match were skipped; exact, since ties go to the first match found.
+But a search visits only about 3 nodes (7.1M visits in 2.3M searches on a
+180-frame clip), the bound cut 890 of them, and keeping heights up to date
+made the phase 24% slower. The visits are few already; what is left is
+branches the CPU cannot predict.
 
 ## References
 

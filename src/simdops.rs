@@ -1627,230 +1627,341 @@ mod delta_hist_tests {
 // ---------------------------------------------------------------------------
 // Dither::Auto banding score (see dither::BandGate)
 
-/// Padding on each side of the padded index/flag rows used by
-/// `band_score_row`: at least RUN, rounded to a vector-friendly 16.
-pub const BAND_PAD: usize = 16;
-
-/// Score one row of the nearest-index map. `idxp` is the row padded by
-/// BAND_PAD bytes of 0xFF (never a palette index) on each side; `prev`
-/// the previous row (unpadded) or None; `flat_prev` the previous row's
-/// long-run flags (padded like `idxp`, zeros in the pads). Writes this
-/// row's flags into `flat_cur` (same layout) and one candidate byte per
-/// pixel into `cand`: bit 0 = horizontal contour candidate (x-1 | x), bit
-/// 1 = vertical (prev | x). Candidates are boundaries whose two endpoints
-/// both lie inside same-index runs of at least RUN pixels; the caller
-/// applies the colour-pair test to the (sparse) candidates.
-#[allow(clippy::too_many_arguments)]
+/// Score one row of the nearest-index map: report every contour candidate
+/// as `found(x, kinds)`, where bit 0 of `kinds` is a horizontal candidate
+/// (between x-1 and x) and bit 1 a vertical one (between the row above and
+/// this one, at x). Candidates are boundaries whose two sides both lie
+/// inside same-index runs of at least RUN pixels; the caller applies the
+/// colour-pair test to them, and there are few.
+///
+/// `flat` receives a bit per pixel, 64 to a word: whether it lies in such
+/// a run. `above` is the row above and its flags. Everything after the
+/// byte comparisons happens on those words, 64 pixels at a time.
 pub fn band_score_row(
     level: Level,
-    idxp: &[u8],
-    prev: Option<&[u8]>,
-    flat_prev: &[u8],
-    flat_cur: &mut [u8],
-    ltmp: &mut [u8],
-    cand: &mut [u8],
-    w: usize,
-) {
-    fearless_simd::dispatch!(level, simd => band_score_row_impl(simd, idxp, prev, flat_prev, flat_cur, ltmp, cand, w))
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn band_score_row_impl<S: Simd>(
-    simd: S,
-    idxp: &[u8],
-    prev: Option<&[u8]>,
-    flat_prev: &[u8],
-    flat_cur: &mut [u8],
-    ltmp: &mut [u8],
-    cand: &mut [u8],
-    w: usize,
+    idx: &[u8],
+    above: Option<(&[u8], &[u64])>,
+    flat: &mut [u64],
+    joins: &mut [u64],
+    mut found: impl FnMut(usize, u8),
 ) {
     use crate::dither::BandGate;
-    const P: usize = BAND_PAD;
-    const RUN: usize = BandGate::RUN;
-    let one = u8x64::splat(simd, 1);
-    let zero = u8x64::splat(simd, 0);
-    // L[x] = the RUN pixels ending at x are all equal (ltmp, padded layout,
-    // zero beyond the row so the OR below reads nothing past the end)
-    ltmp[..P].fill(0);
-    ltmp[P + w..].fill(0);
-    let mut x = 0usize;
-    while x < w {
-        let n = 64.min(w - x);
-        let base = P + x;
-        let c = load64(simd, idxp, base, n);
-        let mut m = c.simd_eq(load64(simd, idxp, base - 1, n));
-        for k in 2..RUN {
-            m &= c.simd_eq(load64(simd, idxp, base - k, n));
-        }
-        store64(m.select(one, zero), ltmp, base, n);
-        x += 64;
+    // the shifts below are spelled out for this length
+    const { assert!(BandGate::RUN == 8) };
+    let w = idx.len();
+    let words = w.div_ceil(64);
+    let (flat, joins) = (&mut flat[..words], &mut joins[..words]);
+    // joins: pixel x has the same index as x + 1
+    joins.fill(0);
+    eq_bits(level, &idx[..w - 1], &idx[1..], joins);
+    let mut starts_before = 0u64;
+    for i in 0..words {
+        // starts: x begins 8 equal pixels, that is, 7 joins in a row
+        let next = joins.get(i + 1).copied().unwrap_or(0);
+        let mut s = (next as u128) << 64 | joins[i] as u128;
+        s &= s >> 1;
+        s &= s >> 2;
+        s &= s >> 3;
+        let starts = s as u64;
+        // flat: such a start lies at most 7 pixels back
+        let mut f = (starts as u128) << 64 | starts_before as u128;
+        f |= f << 1;
+        f |= f << 2;
+        f |= f << 4;
+        flat[i] = (f >> 64) as u64;
+        starts_before = starts;
     }
-    // flat[x] = OR of L[x + s] for s in 0..RUN: x lies inside some run of
-    // RUN equal pixels
-    flat_cur[..P].fill(0);
-    flat_cur[P + w..].fill(0);
-    x = 0;
-    while x < w {
-        let n = 64.min(w - x);
-        let base = P + x;
-        let mut f = load64(simd, ltmp, base, n);
-        for s in 1..RUN {
-            f |= load64(simd, ltmp, base + s, n);
+    let mut same = [0u64; 16];
+    for (c, chunk) in idx.chunks(64 * same.len()).enumerate() {
+        let base = c * same.len();
+        if let Some((above, _)) = above {
+            let from = base * 64;
+            eq_bits(level, chunk, &above[from..from + chunk.len()], &mut same);
         }
-        store64(f, flat_cur, base, n);
-        x += 64;
-    }
-    // candidates
-    x = 0;
-    while x < w {
-        let n = 64.min(w - x);
-        let base = P + x;
-        let c = load64(simd, idxp, base, n);
-        let f = load64(simd, flat_cur, base, n).simd_eq(one);
-        let left = load64(simd, idxp, base - 1, n);
-        let fl = load64(simd, flat_cur, base - 1, n).simd_eq(one);
-        let h = f & fl & !c.simd_eq(left);
-        let mut out = h.select(one, zero);
-        if let Some(prev) = prev {
-            let pv = load64(simd, prev, x, n);
-            let fp = load64(simd, flat_prev, base, n).simd_eq(one);
-            let v = f & fp & !c.simd_eq(pv);
-            out |= v.select(u8x64::splat(simd, 2), zero);
+        for i in base..base + chunk.len().div_ceil(64) {
+            let f = flat[i];
+            let (flat_before, joins_before) = match i {
+                0 => (0, 0),
+                _ => (flat[i - 1], joins[i - 1]),
+            };
+            let left_flat = f << 1 | flat_before >> 63;
+            let left_same = joins[i] << 1 | joins_before >> 63;
+            let across = f & left_flat & !left_same;
+            let down = match above {
+                Some((_, flat_above)) => f & flat_above[i] & !same[i - base],
+                None => 0,
+            };
+            let mut any = across | down;
+            while any != 0 {
+                let bit = any.trailing_zeros();
+                let kinds = (across >> bit & 1) | (down >> bit & 1) << 1;
+                found(i * 64 + bit as usize, kinds as u8);
+                any &= any - 1;
+            }
         }
-        store64(out, cand, x, n);
-        x += 64;
     }
 }
 
-/// 64 bytes from `buf[at..]`, zero-filled past `n` valid bytes (rows are
-/// padded, so the load itself never runs past the buffer).
-#[inline(always)]
-fn load64<S: Simd>(simd: S, buf: &[u8], at: usize, n: usize) -> u8x64<S> {
-    if n == 64 {
-        u8x64::from_slice(simd, &buf[at..at + 64])
-    } else {
-        let mut tmp = [0u8; 64];
-        let avail = (buf.len() - at).min(64);
-        tmp[..avail].copy_from_slice(&buf[at..at + avail]);
-        u8x64::from_slice(simd, &tmp)
-    }
+/// Bit `i` of `out` says whether `a[i] == b[i]`, 64 to a word; bits past
+/// the end of the slices, up to the end of their last word, are clear.
+#[inline]
+pub fn eq_bits(level: Level, a: &[u8], b: &[u8], out: &mut [u64]) {
+    assert!(a.len() == b.len() && out.len() >= a.len().div_ceil(64));
+    fearless_simd::dispatch!(level, simd => eq_bits_impl(simd, a, b, out))
 }
 
 #[inline(always)]
-fn store64<S: Simd>(v: u8x64<S>, buf: &mut [u8], at: usize, n: usize) {
-    if n == 64 {
-        v.store_slice(&mut buf[at..at + 64]);
-    } else {
-        let arr: [u8; 64] = v.into();
-        buf[at..at + n].copy_from_slice(&arr[..n]);
+fn eq_bits_impl<S: Simd>(simd: S, a: &[u8], b: &[u8], out: &mut [u64]) {
+    let (aw, at) = a.as_chunks::<64>();
+    let (bw, bt) = b.as_chunks::<64>();
+    for ((a, b), out) in aw.iter().zip(bw).zip(out.iter_mut()) {
+        let eq = u8x64::from_slice(simd, a).simd_eq(u8x64::from_slice(simd, b));
+        *out = eq.to_bitmask();
+    }
+    if !at.is_empty() {
+        let mut bits = 0;
+        for (i, (a, b)) in at.iter().zip(bt).enumerate() {
+            bits |= ((a == b) as u64) << i;
+        }
+        out[aw.len()] = bits;
+    }
+}
+
+/// List the positions where `new` differs from `old`, and make `old` match.
+/// Returns how many there are; `list` must be at least as long as the rows.
+pub fn take_changed(level: Level, old: &mut [u32], new: &[u32], list: &mut [u16]) -> usize {
+    fearless_simd::dispatch!(level, simd => take_changed_impl(simd, old, new, list))
+}
+
+#[inline(always)]
+fn take_changed_impl<S: Simd>(simd: S, old: &mut [u32], new: &[u32], list: &mut [u16]) -> usize {
+    /// The positions of a byte's set bits, first ones first.
+    static SET_BITS: [[u16; 8]; 256] = {
+        let mut t = [[0u16; 8]; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut bit, mut n) = (0, 0);
+            while bit < 8 {
+                if m >> bit & 1 != 0 {
+                    t[m][n] = bit;
+                    n += 1;
+                }
+                bit += 1;
+            }
+            m += 1;
+        }
+        t
+    };
+    assert!(old.len() == new.len() && list.len() >= new.len() && new.len() <= 1 << 16);
+    let (oc, ot) = old.as_chunks_mut::<16>();
+    let (nc, nt) = new.as_chunks::<16>();
+    let mut n = 0usize;
+    for (c, (old, new)) in oc.iter_mut().zip(nc).enumerate() {
+        let same = u32x16::from_slice(simd, old).simd_eq(u32x16::from_slice(simd, new));
+        let changed = !(same.to_bitmask() as u16);
+        if changed == 0 {
+            continue;
+        }
+        *old = *new;
+        // Write eight positions whatever the count, and keep the ones that
+        // are real: at most as many as there were pixels before these, so
+        // the write always fits.
+        for (half, bits) in changed.to_le_bytes().into_iter().enumerate() {
+            let base = (c * 16 + half * 8) as u16;
+            let set = SET_BITS[bits as usize].map(|b| b + base);
+            list[n..n + 8].copy_from_slice(&set);
+            n += bits.count_ones() as usize;
+        }
+    }
+    let base = nc.len() * 16;
+    for (i, (old, &new)) in ot.iter_mut().zip(nt).enumerate() {
+        if *old != new {
+            *old = new;
+            list[n] = (base + i) as u16;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Re-expand packed RGB to RGBA with alpha 255.
+pub fn expand_rgb(level: Level, rgb: &[u8], rgba: &mut [u8]) {
+    fearless_simd::dispatch!(level, simd => expand_rgb_impl(simd, rgb, rgba))
+}
+
+#[inline(always)]
+fn expand_rgb_impl<S: Simd>(simd: S, rgb: &[u8], rgba: &mut [u8]) {
+    let n = rgba.len() / 4;
+    assert!(rgb.len() >= n * 3);
+    let order = u8x16::from_slice(simd, &[0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0]);
+    let alpha = u8x16::from_slice(
+        simd,
+        &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+    );
+    // Each step reads 16 bytes and uses 12, so stop where those four extra
+    // bytes would pass the end.
+    let steps = (rgb.len().saturating_sub(4) / 12).min(n / 4);
+    for i in 0..steps {
+        let px = u8x16::from_slice(simd, &rgb[i * 12..i * 12 + 16]);
+        (px.swizzle_dyn_within_blocks(order) | alpha).store_slice(&mut rgba[i * 16..i * 16 + 16]);
+    }
+    let (out, src) = (&mut rgba[steps * 16..], &rgb[steps * 12..]);
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<3>().0)
+    {
+        *dst = [src[0], src[1], src[2], 255];
+    }
+}
+
+/// Pack RGBA to RGB, dropping the alpha.
+pub fn pack_rgba(level: Level, rgba: &[u8], rgb: &mut [u8]) {
+    fearless_simd::dispatch!(level, simd => pack_rgba_impl(simd, rgba, rgb))
+}
+
+#[inline(always)]
+fn pack_rgba_impl<S: Simd>(simd: S, rgba: &[u8], rgb: &mut [u8]) {
+    let n = rgba.len() / 4;
+    assert!(rgb.len() >= n * 3);
+    let order = u8x16::from_slice(simd, &[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0]);
+    // Each step writes 16 bytes of which 12 count; the next step (or the
+    // tail) overwrites the rest, which must exist.
+    let steps = (rgb.len().saturating_sub(4) / 12).min(n / 4);
+    for i in 0..steps {
+        let px = u8x16::from_slice(simd, &rgba[i * 16..i * 16 + 16]);
+        px.swizzle_dyn_within_blocks(order)
+            .store_slice(&mut rgb[i * 12..i * 12 + 16]);
+    }
+    let (out, src) = (&mut rgb[steps * 12..], &rgba[steps * 16..]);
+    for (dst, src) in out
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *dst = [src[0], src[1], src[2]];
     }
 }
 
 #[cfg(test)]
-mod band_tests {
+mod row_tests {
     use super::*;
     use crate::dither::BandGate;
 
-    /// Scalar reference: flags and candidates as defined in the docs.
-    fn reference(idx: &[u8], prev: Option<&[u8]>, flat_prev: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn lcg(s: &mut u32) -> u32 {
+        *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *s >> 16
+    }
+
+    /// Per-pixel flags and candidates, straight from the definitions.
+    fn reference(idx: &[u8], above: Option<&[u8]>, flat_above: &[bool]) -> (Vec<bool>, Vec<u8>) {
         let w = idx.len();
-        // flat[i] = the run containing i has length >= RUN
-        let mut flat = vec![0u8; w];
+        let mut flat = vec![false; w];
         let mut start = 0;
         for i in 1..=w {
             if i == w || idx[i] != idx[start] {
                 if i - start >= BandGate::RUN {
-                    flat[start..i].fill(1);
+                    flat[start..i].fill(true);
                 }
                 start = i;
             }
         }
-        let mut cand = vec![0u8; w];
-        for i in 0..w {
-            if i > 0 && idx[i] != idx[i - 1] && flat[i] == 1 && flat[i - 1] == 1 {
-                cand[i] |= 1;
-            }
-            if let Some(p) = prev {
-                if idx[i] != p[i] && flat[i] == 1 && flat_prev[i] == 1 {
-                    cand[i] |= 2;
-                }
-            }
-        }
+        let cand = (0..w)
+            .map(|i| {
+                let h = i > 0 && idx[i] != idx[i - 1] && flat[i] && flat[i - 1];
+                let v = above.is_some_and(|a| idx[i] != a[i] && flat[i] && flat_above[i]);
+                h as u8 | (v as u8) << 1
+            })
+            .collect();
         (flat, cand)
     }
 
     #[test]
     fn band_score_row_matches_reference() {
-        let w = 203; // three full vectors + tail
-        let mut s = 7u32;
-        let mut rnd = || {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            s >> 24
-        };
-        // runs of random length 1..20 of random indices
-        let mk = |rnd: &mut dyn FnMut() -> u32| {
-            let mut v = Vec::new();
-            while v.len() < w {
-                let len = (rnd() % 20 + 1) as usize;
-                let c = (rnd() % 5) as u8;
-                v.extend(std::iter::repeat_n(c, len));
+        let mut seed = 7u32;
+        let mut seen = 0;
+        for w in [
+            1usize, 2, 7, 8, 9, 63, 64, 65, 127, 128, 203, 480, 1024, 1025, 1100,
+        ] {
+            for _ in 0..40 {
+                // runs of random length 1..20 of random indices
+                let mut row = || {
+                    let mut v = Vec::new();
+                    while v.len() < w {
+                        let len = (lcg(&mut seed) % 20 + 1) as usize;
+                        v.extend(std::iter::repeat_n((lcg(&mut seed) % 5) as u8, len));
+                    }
+                    v.truncate(w);
+                    v
+                };
+                let (above, idx) = (row(), row());
+                let words = w.div_ceil(64);
+                let (mut flat_above, mut flat) = (vec![!0u64; words], vec![!0u64; words]);
+                let mut joins = vec![!0u64; words];
+                let unpack = |bits: &[u64]| -> Vec<bool> {
+                    (0..w).map(|x| bits[x / 64] >> (x % 64) & 1 != 0).collect()
+                };
+                let mut got = vec![0u8; w];
+                let found = |x: usize, k| got[x] = k;
+                band_score_row(level(), &above, None, &mut flat_above, &mut joins, found);
+                let (want_above, want) = reference(&above, None, &[]);
+                assert_eq!(
+                    (unpack(&flat_above), got),
+                    (want_above.clone(), want),
+                    "w={w}"
+                );
+                let mut got = vec![0u8; w];
+                let found = |x: usize, k| got[x] = k;
+                let up = Some((&above[..], &flat_above[..]));
+                band_score_row(level(), &idx, up, &mut flat, &mut joins, found);
+                let (want_flat, want) = reference(&idx, Some(&above), &want_above);
+                seen |= want.iter().fold(0, |a, b| a | b);
+                assert_eq!((unpack(&flat), got), (want_flat, want), "w={w}");
             }
-            v.truncate(w);
-            v
-        };
-        let prev = mk(&mut rnd);
-        let idx = mk(&mut rnd);
-        let (flat_prev_ref, _) = reference(&prev, None, &[]);
-        let (want_flat, want_cand) = reference(&idx, Some(&prev), &flat_prev_ref);
-        const P: usize = BAND_PAD;
-        let mut idxp = vec![0xFFu8; w + 2 * P];
-        idxp[P..P + w].copy_from_slice(&idx);
-        let mut flat_prev = vec![0u8; w + 2 * P];
-        flat_prev[P..P + w].copy_from_slice(&flat_prev_ref);
-        let mut flat_cur = vec![0u8; w + 2 * P];
-        let mut ltmp = vec![0u8; w + 2 * P];
-        let mut cand = vec![0u8; w];
-        band_score_row(
-            level(),
-            &idxp,
-            Some(&prev),
-            &flat_prev,
-            &mut flat_cur,
-            &mut ltmp,
-            &mut cand,
-            w,
-        );
-        if flat_cur[P..P + w] != want_flat[..] {
-            let i = (0..w).find(|&i| flat_cur[P + i] != want_flat[i]).unwrap();
-            panic!(
-                "flat mismatch at {i}: idx[{}..{}]={:?} got {:?} want {:?}",
-                i.saturating_sub(9),
-                (i + 9).min(w),
-                &idx[i.saturating_sub(9)..(i + 9).min(w)],
-                &flat_cur[P + i.saturating_sub(9)..P + (i + 9).min(w)],
-                &want_flat[i.saturating_sub(9)..(i + 9).min(w)]
-            );
         }
-        if cand != want_cand {
-            let i = (0..w).find(|&i| cand[i] != want_cand[i]).unwrap();
-            panic!(
-                "cand mismatch at {i}: got {} want {} idx {:?} prev {:?} flat {:?} flatp {:?}",
-                cand[i],
-                want_cand[i],
-                &idx[i.saturating_sub(2)..(i + 2).min(w)],
-                &prev[i.saturating_sub(2)..(i + 2).min(w)],
-                &flat_cur[P + i.saturating_sub(2)..P + (i + 2).min(w)],
-                &flat_prev[P + i.saturating_sub(2)..P + (i + 2).min(w)]
-            );
+        assert_eq!(seen, 3, "test input must produce both kinds of candidate");
+    }
+
+    #[test]
+    fn take_changed_lists_differences_in_order() {
+        let mut seed = 3u32;
+        for w in [0usize, 1, 7, 15, 16, 17, 31, 40, 480] {
+            for odds in [1, 2, 9, 1000] {
+                let mut old: Vec<u32> = (0..w).map(|_| lcg(&mut seed)).collect();
+                let new: Vec<u32> = old
+                    .iter()
+                    .map(|&v| v ^ (lcg(&mut seed).is_multiple_of(odds)) as u32)
+                    .collect();
+                let want: Vec<u16> = (0..w)
+                    .filter(|&i| old[i] != new[i])
+                    .map(|i| i as u16)
+                    .collect();
+                let mut list = vec![0u16; w];
+                let n = take_changed(level(), &mut old, &new, &mut list);
+                assert_eq!(list[..n], want);
+                assert_eq!(old, new);
+            }
         }
-        assert!(
-            want_cand.iter().any(|&c| c != 0),
-            "test input must produce candidates"
-        );
+    }
+
+    #[test]
+    fn rgb_expands_and_packs_at_every_length() {
+        for n in 0..70usize {
+            let rgb: Vec<u8> = (0..n * 3).map(|i| (i * 7 + 1) as u8).collect();
+            let mut rgba = vec![9u8; n * 4];
+            expand_rgb(level(), &rgb, &mut rgba);
+            for (px, src) in rgba.chunks(4).zip(rgb.chunks(3)) {
+                assert_eq!(px, [src[0], src[1], src[2], 255]);
+            }
+            let mut back = vec![9u8; n * 3];
+            pack_rgba(level(), &rgba, &mut back);
+            assert_eq!(back, rgb);
+        }
     }
 }
+
 /// Classify all 64 integer colors in a six-bit RGB cell. Each SIMD lane
 /// holds a query, so a candidate's Lab value is broadcast once to eight
 /// queries instead of loading and horizontally reducing it per query.
