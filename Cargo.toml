@@ -11,7 +11,7 @@ fearless_simd = "1.2.0"
 # musl's malloc is slow under multithreaded allocation; swap it out so the
 # static binary matches the glibc build's speed.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 [lints.clippy]
 # The OkLab coefficients deliberately carry the reference implementation's
